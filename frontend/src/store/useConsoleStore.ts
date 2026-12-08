@@ -63,7 +63,7 @@ export const useConsoleStore = create<ConsoleState>((set, get) => ({
   telemetrySummary: {},
   systemStats: undefined,
 
-  eventsConfig: { lines: [], zones: [], cues: [], integrity: [] },
+  eventsConfig: { lines: [], zones: [], cues: [], integrity: [], guardReferences: [] },
   events: [],
   counters: { byLine: {}, byZone: {} },
 

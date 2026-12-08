@@ -10,9 +10,17 @@ import av
 import numpy as np
 from PIL import Image, ImageDraw
 
+from .behavior import person_summaries
 from .contracts import EventDefinition, RunRequest
 from .media import decoded
 from .storage import write_json
+
+# Coarse colour-histogram intersection above which a tracked person is drawn as a
+# possible guard. This only annotates the clip for the model; it never filters a
+# person out, because a wrong uniform or a dark frame must not hide a real guard.
+GUARD_SIMILARITY = 0.45
+GUARD_COLOR = "#ff9f1a"
+PERSON_COLOR = "#88bbaa"
 
 
 def windows(trigger: float, event: EventDefinition, duration: float):
@@ -234,6 +242,10 @@ def build_sample(run_dir: Path, config: dict, request: RunRequest, candidate: di
 def render_preview(run_dir: Path, sample_id: str) -> Path:
     """Render a sample contact sheet from its manifest on first request."""
     manifest_path = run_dir / "samples" / f"{sample_id}.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("kind") == "behavior":
+            return render_behavior_preview(run_dir, sample_id, manifest)
     preview_path = run_dir / "previews" / f"{sample_id}.jpg"
     if preview_path.is_file():
         return preview_path
@@ -288,3 +300,134 @@ def contact_sheet(frames, times, path):
         sheet.paste(im, (x, y))
         draw.text((x + 4, y + 184), f"{times[index]:.3f}s", fill="white")
     sheet.save(path)
+
+
+def _color_histogram(image: np.ndarray) -> np.ndarray:
+    """Coarse 8x8x8 RGB histogram used only to hint at guards."""
+    pixels = image.reshape(-1, 3) // 32
+    counts = np.bincount(pixels[:, 0] * 64 + pixels[:, 1] * 8 + pixels[:, 2], minlength=512).astype(float)
+    total = counts.sum()
+    return counts / total if total else counts
+
+
+def _reference_histograms(request: RunRequest) -> list[np.ndarray]:
+    histograms = []
+    for reference in getattr(request, "guardReferences", []):
+        path = Path(reference.imagePath)
+        if path.is_file():
+            histograms.append(_color_histogram(np.asarray(Image.open(path).convert("RGB"))))
+    return histograms
+
+
+def _draw_people(draw, people: list[dict], width: int, height: int):
+    """Box every tracked person; possible guards get their own colour and label."""
+    for person in people:
+        x1, y1, x2, y2 = person["bbox"]
+        box = (x1 * width, y1 * height, x2 * width, y2 * height)
+        suspect = bool(person.get("guardCandidate"))
+        color = GUARD_COLOR if suspect else PERSON_COLOR
+        draw.rectangle(box, outline=color, width=2 if suspect else 1)
+        label = f"{'GUARD? ' if suspect else ''}#{person.get('trackId', '?')}"
+        draw.text((max(0, min(width - draw.textlength(label) - 2, box[0])), max(0, box[1] - 12)), label, fill=color)
+
+
+def build_behavior_sample(run_dir: Path, config: dict, request: RunRequest, start: float, end: float,
+                          sample_id: str):
+    """Build one sampled guard-behavior clip: every tracked person is boxed, no POI is drawn.
+
+    Clips are always rendered eagerly: the possible-guard annotation needs pixels,
+    and keeping it in the manifest lets the lazy preview redraw the same evidence.
+    """
+    with sqlite3.connect(run_dir / "observations.sqlite") as db:
+        rows = [json.loads(row[0]) for row in db.execute(
+            "SELECT body FROM observations WHERE time >= ? AND time <= ? ORDER BY time, frame_index", (start, end))]
+    if not rows:
+        raise ValueError("No observations in behavior window")
+    selected = choose_rows(rows, start, end, start, request.sampleFps, request.maxFrames)
+    w, h = config["video"]["width"], config["video"]["height"]
+    scale = min(1, math.sqrt(request.maxPixels / (w * h)))
+    width, height = max(32, int(w * scale / 32) * 32), max(32, int(h * scale / 32) * 32)
+    images = source_images(Path(config["sourcePath"]), config["video"], selected)
+    references = _reference_histograms(request)
+    frames, times, observations, sizes = [], [], [], []
+    time_unreliable, occupied = False, 0
+    for row in selected:
+        im = images.pop(row["frameIndex"]).resize((width, height), Image.Resampling.BICUBIC)
+        draw = ImageDraw.Draw(im)
+        pixels = np.asarray(im)
+        people = []
+        for person in row["persons"]:
+            x1, y1, x2, y2 = person["bbox"]
+            crop = pixels[max(0, int(y1 * height / h)):max(0, int(y2 * height / h)),
+                          max(0, int(x1 * width / w)):max(0, int(x2 * width / w))]
+            similarity = max((float(np.minimum(_color_histogram(crop), reference).sum())
+                              for reference in references), default=0.0) if crop.size else 0.0
+            people.append({"trackId": person.get("trackId"),
+                           "bbox": [round(v, 3) for v in (x1 / w, y1 / h, x2 / w, y2 / h)],
+                           "guardSimilarity": round(similarity, 3),
+                           "guardCandidate": bool(references) and similarity >= GUARD_SIMILARITY})
+            sizes.append((y2 - y1) * height / h)
+        occupied += 1 if people else 0
+        _draw_people(draw, people, width, height)
+        times.append(row["mediaTimeSec"])
+        time_unreliable = time_unreliable or row["timeSource"] != "pts"
+        observations.append({"timeSec": row["mediaTimeSec"], "people": people})
+        frames.append(pixels)
+    original_count = len(selected)
+    encoded_count = original_count + (original_count % 2)
+    if original_count % 2:
+        frames.append(frames[-1])
+        times.append(times[-1])
+    # This installed processor computes timestamps as indices/fps. A millisecond
+    # timebase preserves true PTS for VFR too; these are explicitly not source indices.
+    metadata = {"fps": 1000.0, "duration": config["video"]["durationSec"],
+                "total_num_frames": math.ceil(config["video"]["durationSec"] * 1000),
+                "frames_indices": [round(t * 1000) for t in times]}
+    candidates = {person["trackId"] for observation in observations for person in observation["people"]
+                  if person["guardCandidate"]}
+    # Reuse the advisory keys the shared post-processing reads: "target" here is the
+    # person the clip is about, which for behavior clips means any tracked person.
+    quality = {"targetVisibleFraction": occupied / original_count, "identityAmbiguous": False,
+               "timeUnreliable": time_unreliable, "contextTruncated": False,
+               "medianTargetHeightPx": float(np.median(sizes)) if sizes else 0,
+               "uniqueFrameCount": original_count, "guardCandidateTracks": sorted(t for t in candidates if t is not None)}
+    manifest = {"kind": "behavior", "sampleId": sample_id, "window": {"startSec": start, "endSec": end},
+                "sourceFrameIndices": [r["frameIndex"] for r in selected],
+                "sourcePtsSeconds": [r["sourcePtsSec"] for r in selected],
+                "sampleTimesSeconds": times, "encodedFrames": encoded_count,
+                "padding": encoded_count - original_count,
+                "width": width, "height": height, "quality": quality, "observations": observations,
+                "people": person_summaries(selected, w, h),
+                "guardReferenceIds": [reference.id for reference in getattr(request, "guardReferences", [])],
+                "videoMetadata": metadata, "timeMapping": "millisecond_timebase_v1"}
+    write_json(run_dir / "samples" / f"{sample_id}.json", manifest)
+    preview_path = run_dir / "previews" / f"{sample_id}.jpg"
+    preview_path.parent.mkdir(exist_ok=True)
+    contact_sheet(frames, times, preview_path)
+    return np.stack(frames), metadata, manifest
+
+
+def render_behavior_preview(run_dir: Path, sample_id: str, manifest: dict) -> Path:
+    """Redraw a behavior clip contact sheet from its manifest."""
+    preview_path = run_dir / "previews" / f"{sample_id}.jpg"
+    if preview_path.is_file():
+        return preview_path
+    config = json.loads((run_dir / "request.json").read_text(encoding="utf-8"))
+    rows = [{"frameIndex": index, "sourcePtsSec": pts, "mediaTimeSec": t}
+            for index, pts, t in zip(manifest["sourceFrameIndices"], manifest["sourcePtsSeconds"],
+                                     manifest["sampleTimesSeconds"], strict=False)]
+    images = source_images(Path(config["sourcePath"]), config["video"], rows)
+    width, height = manifest["width"], manifest["height"]
+    frames = []
+    for row, observation in zip(rows, manifest["observations"], strict=True):
+        im = images.pop(row["frameIndex"]).resize((width, height), Image.Resampling.BICUBIC)
+        _draw_people(ImageDraw.Draw(im), observation.get("people") or [], width, height)
+        frames.append(np.asarray(im))
+    if len(frames) % 2:
+        frames.append(frames[-1])
+    times = manifest["sampleTimesSeconds"][:len(frames)]
+    preview_path.parent.mkdir(exist_ok=True)
+    tmp = preview_path.with_name(f"{preview_path.stem}.tmp{preview_path.suffix}")
+    contact_sheet(frames, times, tmp)
+    os.replace(tmp, preview_path)
+    return preview_path

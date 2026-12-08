@@ -9,8 +9,9 @@ from .models import default_model_path
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")]
 Coordinate = Annotated[float, Field(ge=0, le=1)]
 Point = tuple[Coordinate, Coordinate]
-Trigger = Literal["line.cross", "zone.enter", "zone.leave", "initial_inside", "cue.on", "integrity.change"]
-RuleCategory = Literal["poi_event", "forced_passage", "integrity"]
+Trigger = Literal["line.cross", "zone.enter", "zone.leave", "initial_inside", "cue.on", "integrity.change",
+                   "behavior.sample"]
+RuleCategory = Literal["poi_event", "forced_passage", "integrity", "guard_behavior"]
 
 
 class StrictModel(BaseModel):
@@ -133,6 +134,19 @@ class IntegrityZone(StrictModel):
         return self
 
 
+class GuardReference(StrictModel):
+    """A manually drawn exemplar of a security guard, cropped before the run starts.
+
+    The image is the only way the un-finetuned model can tell guards from other
+    people, so a guard-behavior run requires at least one reference.
+    """
+
+    id: Identifier
+    label: str = Field(default="", max_length=200)
+    # Resolved to an absolute path by the API/CLI before the run starts.
+    imagePath: str = Field(min_length=1, max_length=4096)
+
+
 class EventDefinition(StrictModel):
     id: Identifier
     description: str = Field(min_length=1, max_length=1500)
@@ -158,6 +172,14 @@ class EventDefinition(StrictModel):
             raise ValueError("Description and time window must not be empty")
         if "cue.on" in self.triggerKinds and any(kind != "cue.on" for kind in self.triggerKinds):
             raise ValueError("cue.on cannot be combined with POI triggers")
+        if self.category == "guard_behavior":
+            # Sampled clips carry no POI, signal or integrity region at all.
+            if self.triggerKinds != ["behavior.sample"]:
+                raise ValueError("Guard-behavior rules are triggered by behavior.sample")
+            if self.poiIds or self.cueIds or self.integrityIds:
+                raise ValueError("Guard-behavior rules do not bind regions")
+        elif "behavior.sample" in self.triggerKinds:
+            raise ValueError("behavior.sample is reserved for guard-behavior rules")
         return self
 
 
@@ -179,28 +201,41 @@ class AnalysisParameters(StrictModel):
     # render eagerly because they need the frames in memory.
     previewMode: Literal["eager", "lazy"] = "lazy"
     dryRun: bool = False
+    # Guard-behavior sampling: share of the person-present timeline that is sent
+    # to the VLM as random clips, the clip length, and a cost gate on clip count.
+    behaviorSampleRatio: float = Field(default=0.1, ge=0.01, le=1)
+    behaviorClipSec: float = Field(default=5, ge=3, le=15)
+    behaviorMaxSamples: int = Field(default=600, ge=0, le=100000)
+    # 0 draws a fresh seed per run; the effective seed is always written to
+    # behavior-samples.json so any result can be traced back to its clip.
+    behaviorSeed: int = Field(default=0, ge=0, le=2**31 - 1)
 
 
 class RunRequest(AnalysisParameters):
     videoId: Identifier
-    # Integrity-only runs are valid: no tracking POI is required when at least
-    # one integrity zone is monitored.
+    # Integrity-only and guard-behavior-only runs are valid: no tracking POI is
+    # required when at least one integrity zone or guard-behavior rule exists.
     pois: list[Poi] = Field(default_factory=list, max_length=50)
     cues: list[CueDefinition] = Field(default_factory=list, max_length=20)
     integrityZones: list[IntegrityZone] = Field(default_factory=list, max_length=20)
+    guardReferences: list[GuardReference] = Field(default_factory=list, max_length=10)
     events: list[EventDefinition] = Field(min_length=1, max_length=30)
 
     @model_validator(mode="after")
     def references(self):
-        if not self.pois and not self.integrityZones:
-            raise ValueError("At least one POI or integrity zone is required")
+        guard_events = [e for e in self.events if e.enabled and e.category == "guard_behavior"]
+        if not self.pois and not self.integrityZones and not guard_events:
+            raise ValueError("At least one POI, integrity zone or guard-behavior rule is required")
+        if guard_events and not self.guardReferences:
+            raise ValueError("Guard-behavior rules need at least one guard reference")
         ids = [p.id for p in self.pois]
         cue_ids = [c.id for c in self.cues]
         integrity_ids = [z.id for z in self.integrityZones]
+        guard_ids = [g.id for g in self.guardReferences]
         event_ids = [e.id for e in self.events]
         if len(set(ids)) != len(ids) or len(set(event_ids)) != len(event_ids) or len(set(cue_ids)) != len(cue_ids) \
-                or len(set(integrity_ids)) != len(integrity_ids):
-            raise ValueError("POI, cue, integrity and event IDs must be unique")
+                or len(set(integrity_ids)) != len(integrity_ids) or len(set(guard_ids)) != len(guard_ids):
+            raise ValueError("POI, cue, integrity, guard reference and event IDs must be unique")
         if not any(e.enabled for e in self.events):
             raise ValueError("At least one event must be enabled")
         for event in self.events:
@@ -230,6 +265,13 @@ class ConditionCheck(StrictModel):
     evidenceTimeSec: float | None = Field(default=None, ge=0)
 
 
+class GuardObservation(StrictModel):
+    """One security guard the model confirmed in a sampled clip."""
+
+    trackId: int | None = None
+    description: str = Field(min_length=1, max_length=500)
+
+
 class ModelAnswer(StrictModel):
     decision: Literal["match", "no_match", "uncertain"]
     confidence: float | None = Field(default=None, ge=0, le=1)
@@ -241,4 +283,6 @@ class ModelAnswer(StrictModel):
     # final decision is derived from these by conjunction; empty for legacy answers,
     # which then fall back to trusting the model's own decision.
     conditions: list[ConditionCheck] = Field(default_factory=list, max_length=10)
+    # Guards the model confirmed in a sampled behavior clip; empty for other answers.
+    guards: list[GuardObservation] = Field(default_factory=list, max_length=5)
     _parse_warnings: list[str] = PrivateAttr(default_factory=list)

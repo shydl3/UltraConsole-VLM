@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { apiVlm, type ServerVideo } from '../../api/client'
+import { apiVlm, apiVlmDeleteGuardReference, apiVlmGuardReferenceImage, apiVlmListGuardReferences, type ServerVideo } from '../../api/client'
 import type { EventsConfig } from '../../api/contracts'
 import { useT } from '../../i18n'
+import { useConsoleStore } from '../../store/useConsoleStore'
 import { vlmCues, vlmIntegrity, vlmPois, type VlmRun, type VlmTask } from '../../utils/vlm'
 import { ServerVideoDialog } from '../viewer/widgets/ServerVideoDialog'
 import styles from './VlmPanel.module.css'
@@ -16,6 +17,16 @@ import { openReviewWindow } from '../../utils/reviewWindow'
 import { TaskQueue } from './TaskQueue'
 
 const fileKey = (file: ServerVideo) => `${file.name}:${file.size}:${file.videoId}`
+
+function GuardThumb({ id, label }: { id: string; label: string }) {
+  const [url, setUrl] = useState('')
+  useEffect(() => {
+    let alive = true
+    void apiVlmGuardReferenceImage(id).then(value => { if (alive) setUrl(value) }).catch(() => {})
+    return () => { alive = false }
+  }, [id])
+  return url ? <img className={styles.guardThumb} src={url} alt={label} /> : null
+}
 
 export function VlmPanel({ video, eventsConfig, basicRunning, onBusyChange, onSelectVideo }: {
   video: ServerVideo | null; eventsConfig: EventsConfig; basicRunning: boolean
@@ -58,6 +69,36 @@ export function VlmPanel({ video, eventsConfig, basicRunning, onBusyChange, onSe
       return ids
     })
   }, [])
+
+  const guardReferences = useMemo(() => eventsConfig.guardReferences || [], [eventsConfig.guardReferences])
+
+  // Drawn exemplars live on the server, so a reload re-attaches to them.
+  useEffect(() => {
+    let alive = true
+    void apiVlmListGuardReferences().then(list => {
+      if (!alive) return
+      const store = useConsoleStore.getState()
+      const existing = store.eventsConfig.guardReferences || []
+      const known = new Set(existing.map(item => item.id))
+      const added = list.filter(item => !known.has(item.id)).map(item => ({
+        id: item.id, label: item.label, videoId: item.videoId, timeSec: item.timeSec,
+        polygon: item.points.map(([x, y]) => ({ x, y })), imageUrl: item.imageUrl,
+        width: item.width, height: item.height, createdAt: item.createdAt,
+      }))
+      if (added.length) store.setEventsConfig({ guardReferences: [...existing, ...added] })
+    }).catch(() => { /* The console stays usable without the server list. */ })
+    return () => { alive = false }
+  }, [])
+
+  async function removeGuardReference(id: string) {
+    try {
+      await apiVlmDeleteGuardReference(id)
+      const store = useConsoleStore.getState()
+      store.setEventsConfig({ guardReferences: (store.eventsConfig.guardReferences || []).filter(item => item.id !== id) })
+    } catch (e) {
+      setError(String(e))
+    }
+  }
 
   const files = useMemo(() => {
     const list = video ? [video] : []
@@ -162,7 +203,7 @@ export function VlmPanel({ video, eventsConfig, basicRunning, onBusyChange, onSe
           // browser), so starting a task never transfers bytes again.
           const created = await apiVlm<{ runId: string }>('/runs/from-rules', {
             method: 'POST', headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ videoId: target.videoId, pois: vlmPois(eventsConfig), cues: vlmCues(eventsConfig), integrityZones: vlmIntegrity(eventsConfig), ...selection, ...parameters }),
+            body: JSON.stringify({ videoId: target.videoId, pois: vlmPois(eventsConfig), cues: vlmCues(eventsConfig), integrityZones: vlmIntegrity(eventsConfig), guardReferenceIds: guardReferences.map(item => item.id), ...selection, ...parameters }),
           })
           setSubmissions(previous => previous.map(task => task.key === key
             ? { ...task, runId: created.runId, upload: undefined } : task))
@@ -189,10 +230,24 @@ export function VlmPanel({ video, eventsConfig, basicRunning, onBusyChange, onSe
   return <section className={styles.panel} aria-label={t('vlm.title')}>
     <strong>{t('vlm.title')}</strong>
     <div className={styles.hint}>{t('vlm.hint')}</div>
-    <EventRulesEditor ref={rulesRef} pois={pois} cues={cues} integrity={integrity} onStateChange={setRulesState} />
+    <EventRulesEditor ref={rulesRef} pois={pois} cues={cues} integrity={integrity} guardReferenceCount={guardReferences.length} onStateChange={setRulesState} />
     <CueSettings />
     <IntegritySettings />
     <AnalysisParameters disabled={isBusy} onChange={setParameters} />
+    <div className={styles.files}>
+      <div className={styles.toolbar}>
+        <strong>{t('vlm.guardTitle')}</strong>
+        <span className={styles.hint}>{t('vlm.guardHint')}</span>
+      </div>
+      {!guardReferences.length && <div className={styles.hint}>{t('vlm.guardEmpty')}</div>}
+      <ul className={styles.guardList}>
+        {guardReferences.map(item => <li key={item.id} className={styles.guardRow}>
+          <GuardThumb id={item.id} label={item.label || item.id} />
+          <span className={styles.fileName} title={item.id}>{item.label || item.id}</span>
+          <button type="button" disabled={submitting} onClick={() => void removeGuardReference(item.id)}>{t('vlm.guardRemove')}</button>
+        </li>)}
+      </ul>
+    </div>
     <div className={styles.files}>
       <div className={styles.toolbar}>
         <strong>{t('vlm.batchTitle')}</strong>
@@ -207,7 +262,8 @@ export function VlmPanel({ video, eventsConfig, basicRunning, onBusyChange, onSe
       <div className={styles.hint}>{t('vlm.batchHint')}</div>
       <ul className={styles.fileList}>
         {files.map(item => <li key={fileKey(item)} className={styles.fileRow}>
-          <span className={styles.fileName} title={item.name}>{item.name}</span>
+          {/* Folder imports can hold the same file name in several subfolders. */}
+          <span className={styles.fileName} title={item.relativePath || item.name}>{item.relativePath || item.name}</span>
           {video && fileKey(item) === fileKey(video)
             ? <span className={styles.hint}>{t('vlm.taskCurrent')}</span>
             : <button type="button" disabled={submitting} onClick={() => removeFile(item)}>{t('vlm.batchRemove')}</button>}
@@ -215,12 +271,12 @@ export function VlmPanel({ video, eventsConfig, basicRunning, onBusyChange, onSe
       </ul>
     </div>
     <div className={styles.toolbar}>
-      <button disabled={!files.length || !parameters || (!pois.length && !integrity.length) || basicRunning || submitting || submitLock || duplicateSubmission || rulesState.busy || !rulesState.ready} onClick={() => void start()}>
+      <button disabled={!files.length || !parameters || (!pois.length && !integrity.length && !guardReferences.length) || basicRunning || submitting || submitLock || duplicateSubmission || rulesState.busy || !rulesState.ready} onClick={() => void start()}>
         {submitting ? t('vlm.uploading') : files.length > 1 ? t('vlm.batchStart', { count: files.length })
           : rulesState.dirty ? t('eventRules.saveAndStart') : t('vlm.start')}
       </button>
       {duplicateSubmission && <span className={styles.hint}>{t('vlm.alreadyQueued')}</span>}
-      <span className={styles.hint}>{pois.length} POI{integrity.length ? ` · ${t('vlm.integrityCount', { count: integrity.length })}` : ''} · {files.length ? files[0].name : t('vlm.chooseVideo')}</span>
+      <span className={styles.hint}>{pois.length} POI{integrity.length ? ` · ${t('vlm.integrityCount', { count: integrity.length })}` : ''}{guardReferences.length ? ` · ${t('vlm.guardCount', { count: guardReferences.length })}` : ''} · {files.length ? files[0].name : t('vlm.chooseVideo')}</span>
     </div>
     <TaskQueue submissions={submissions} version={queueVersion} selectedRunId={runId}
       onBusyChange={handleBusy} onRunUpdate={handleRunUpdate} onActiveChange={handleActiveChange} />

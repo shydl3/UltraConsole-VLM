@@ -13,7 +13,7 @@ import { ServerVideoDialog } from '../widgets/ServerVideoDialog'
 import styles from './VideoTab.module.css'
 import { VlmPanel } from '../../vlm/VlmPanel'
 import { prepareVideoPreviewFromVideo } from '../../../utils/videoPreview'
-import { apiVlmMedia, apiVlmThumbnail, type ServerVideo } from '../../../api/client'
+import { apiVlmCreateGuardReference, apiVlmMedia, apiVlmThumbnail, type ServerVideo } from '../../../api/client'
 
 export function VideoTab() {
   const t = useT()
@@ -50,7 +50,7 @@ export function VideoTab() {
   const [running, setRunning] = useState(false)
   const [videoLoaded, setVideoLoaded] = useState(false)
   const [targetFps, setTargetFps] = useState(8)
-  const [editTool, setEditTool] = useState<'none' | 'line' | 'zone' | 'cue' | 'integrity'>('none')
+  const [editTool, setEditTool] = useState<'none' | 'line' | 'zone' | 'cue' | 'integrity' | 'guard'>('none')
   const [roiMenuOpen, setRoiMenuOpen] = useState(false)
   const roiMenuRef = useRef<HTMLDivElement | null>(null)
   const editOverlayRef = useRef<EventEditOverlayHandle | null>(null)
@@ -288,7 +288,7 @@ export function VideoTab() {
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  function edit(mode: 'line' | 'zone' | 'cue' | 'integrity') {
+  function edit(mode: 'line' | 'zone' | 'cue' | 'integrity' | 'guard') {
     videoRef.current?.pause()
     setRoi({ enabled: false })
     if (editTool === mode) {
@@ -297,6 +297,31 @@ export function VideoTab() {
       setEditTool('none')
     } else {
       setEditTool(mode)
+    }
+  }
+
+  /** Upload one outlined guard; the server crops the exemplar out of this frame. */
+  async function createGuardReference(polygon: { x: number; y: number }[]) {
+    const video = pickedVideoRef.current ?? selectedVideo
+    if (!video) {
+      setError(t('video.guardNeedVideo'))
+      return
+    }
+    // The still is always the first frame, so its reference time is zero.
+    const timeSec = useStill ? 0 : Math.max(0, videoRef.current?.currentTime ?? 0)
+    try {
+      const created = await apiVlmCreateGuardReference({ videoId: video.videoId, timeSec, points: polygon.map(p => [p.x, p.y]) })
+      const store = useConsoleStore.getState()
+      const reference = {
+        id: created.id, label: created.label, videoId: created.videoId, timeSec: created.timeSec,
+        polygon: created.points.map(([x, y]) => ({ x, y })), imageUrl: created.imageUrl,
+        width: created.width, height: created.height, createdAt: created.createdAt,
+      }
+      store.setEventsConfig({ guardReferences: [...(store.eventsConfig.guardReferences || []), reference] })
+      setEditTool('none')
+      setError('')
+    } catch (e) {
+      setError(`${t('video.guardFailed')} ${String(e)}`)
     }
   }
 
@@ -339,6 +364,9 @@ export function VideoTab() {
         </NeoButton>
         <NeoButton onClick={() => edit('integrity')} disabled={running || !stageReady} className={editTool === 'integrity' ? styles.toolIntegrity : undefined}>
           {t(editTool === 'integrity' ? 'video.finishEdit' : 'video.drawIntegrity')}
+        </NeoButton>
+        <NeoButton onClick={() => edit('guard')} disabled={running || !stageReady || !selectedVideo} className={editTool === 'guard' ? styles.toolGuard : undefined}>
+          {t(editTool === 'guard' ? 'video.finishEdit' : 'video.drawGuard')}
         </NeoButton>
         <NeoButton disabled={running || (!eventsConfig.lines.length && !eventsConfig.zones.length && !(eventsConfig.cues?.length) && !(eventsConfig.integrity?.length))} onClick={() => {
           useConsoleStore.getState().setEventsConfig({ lines: [], zones: [], cues: [], integrity: [] })
@@ -414,7 +442,7 @@ export function VideoTab() {
       <div className={styles.meta}>{t('video.analysisHint')}</div>
       {editTool !== 'none' && (
         <div className={styles.meta}>
-          {t(editTool === 'line' ? 'video.lineHint' : editTool === 'zone' ? 'video.zoneHint' : editTool === 'cue' ? 'video.cueHint' : 'video.integrityHint')}
+          {t(editTool === 'line' ? 'video.lineHint' : editTool === 'zone' ? 'video.zoneHint' : editTool === 'cue' ? 'video.cueHint' : editTool === 'guard' ? 'video.guardHint' : 'video.integrityHint')}
           {' · '}{t('video.magnifierHint')}
         </div>
       )}
@@ -468,7 +496,8 @@ export function VideoTab() {
         {useStill && !stillUrl && <div className={styles.stillHint}>{t('video.loadingFirstFrame')}</div>}
         {!useStill && <VideoCanvasOverlay videoRef={videoRef} pred={filteredPred} showBBox={osd.bbox} showLabels={osd.labels} />}
         <RoiOverlay key={`roi-${overlayKey}`} anchorRef={anchorRef} />
-        <EventEditOverlay ref={editOverlayRef} key={`edit-${editTool}-${overlayKey}`} anchorRef={anchorRef} enabled={editTool !== 'none'} mode={editTool === 'none' ? 'line' : editTool} />
+        <EventEditOverlay ref={editOverlayRef} key={`edit-${editTool}-${overlayKey}`} anchorRef={anchorRef} enabled={editTool !== 'none'} mode={editTool === 'none' ? 'line' : editTool}
+          onGuardReference={polygon => void createGuardReference(polygon)} />
         <TelemetryHUD telemetry={filteredPred?.telemetry} />
       </div>
       <VlmPanel video={selectedVideo} eventsConfig={eventsConfig} basicRunning={running || preparing} onBusyChange={setSemanticBusy}

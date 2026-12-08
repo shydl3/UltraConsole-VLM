@@ -3,8 +3,9 @@ export type VlmParameters = {
   poseDevice: 'cpu' | 'cuda'; dryRun: boolean
   poseFps: number; conf: number; iou: number; stableSeconds: number; hysteresisPx: number
   maxGapSeconds: number; sampleFps: number; maxFrames: number; maxPixels: number; maxNewTokens: number
+  behaviorSampleRatio: number; behaviorClipSec: number; behaviorMaxSamples: number; behaviorSeed: number
 }
-export const numericParameters = ['sampleFps', 'maxFrames', 'maxPixels', 'poseFps', 'maxNewTokens', 'conf', 'iou', 'stableSeconds', 'hysteresisPx', 'maxGapSeconds'] as const
+export const numericParameters = ['sampleFps', 'maxFrames', 'maxPixels', 'poseFps', 'maxNewTokens', 'conf', 'iou', 'stableSeconds', 'hysteresisPx', 'maxGapSeconds', 'behaviorSampleRatio', 'behaviorClipSec', 'behaviorMaxSamples', 'behaviorSeed'] as const
 export type NumericParameter = typeof numericParameters[number]
 export type ParameterField = { type: string; minimum?: number; maximum?: number; exclusiveMinimum?: number; exclusiveMaximum?: number; multipleOf?: number }
 export type ParameterContract = { defaults: VlmParameters; fields: Record<NumericParameter, ParameterField>; models: { path: string; name: string; available: boolean; error: string | null }[] }

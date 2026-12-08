@@ -16,9 +16,9 @@ type Picked = { name: string; size: number }
  * pick recordings that already live on this machine; confirming imports them
  * by reference (hard link / reuse), so no bytes travel through the browser.
  *
- * In folder mode it imports every video directly inside the current folder in
- * one transaction. Batch recordings from one camera share the same geometry,
- * so the operator draws regions once and starts the whole batch.
+ * In folder mode it imports every video under the current folder, subfolders
+ * included, in one transaction. Batch recordings from one camera share the same
+ * geometry, so the operator draws regions once and starts the whole batch.
  */
 export function ServerVideoDialog({ multiple, folderImport = false, onClose, onPicked }: {
   multiple: boolean; folderImport?: boolean; onClose: () => void; onPicked: (videos: ServerVideo[]) => void
@@ -40,6 +40,7 @@ export function ServerVideoDialog({ multiple, folderImport = false, onClose, onP
 
   // Runs one listing request; the initial mount fetch only settles asynchronously
   // (loading starts true), while navigation also resets the flags from a handler.
+  // Only the opened directory is read: opening a folder never walks its subtree.
   const fetchInto = useCallback((path: string) => {
     const controller = new AbortController()
     void apiVlmBrowse(path, controller.signal)
@@ -94,7 +95,8 @@ export function ServerVideoDialog({ multiple, folderImport = false, onClose, onP
   }
 
   async function importFolder() {
-    if (!listing || busy) return
+    // The root list is a menu of locations, not a folder that can be imported.
+    if (!listing || !listing.path || busy) return
     setFolderBusy(true)
     setError('')
     setFolderErrors([])
@@ -121,15 +123,19 @@ export function ServerVideoDialog({ multiple, folderImport = false, onClose, onP
 
   const selectedCount = Object.keys(selected).length
   const videoCount = listing?.files.length ?? 0
+  const dirCount = listing?.dirs.length ?? 0
+  const atRootList = !!listing && !listing.path
+  // Subfolders count: a tree that only holds recordings in subfolders stays importable.
+  const folderHasContent = !atRootList && (videoCount > 0 || dirCount > 0)
   return <dialog ref={ref} className={styles.dialog} aria-label={t(folderImport ? 'serverBrowser.titleFolder' : multiple ? 'serverBrowser.titleMultiple' : 'serverBrowser.title')}
     onCancel={e => { e.preventDefault(); if (!busy) onClose() }}>
     <h2>{t(folderImport ? 'serverBrowser.titleFolder' : multiple ? 'serverBrowser.titleMultiple' : 'serverBrowser.title')}</h2>
     <div className={styles.hint}>{folderImport
       ? t('serverBrowser.folderHint')
-      : t('serverBrowser.hint', { root: listing?.root ?? '' })}</div>
+      : atRootList ? t('serverBrowser.rootsHint') : t('serverBrowser.hint', { root: listing?.root ?? '' })}</div>
     <div className={styles.path}>
-      <button type="button" disabled={!listing?.parent || busy}
-        onClick={() => { if (listing?.parent) load(listing.parent) }}>{t('serverBrowser.parent')}</button>
+      <button type="button" disabled={listing?.parent == null || busy}
+        onClick={() => { if (listing && listing.parent != null) load(listing.parent) }}>{t('serverBrowser.parent')}</button>
       <div className={styles.current} title={listing?.path}>{listing?.path ?? '…'}</div>
       <button type="button" disabled={loading || busy}
         onClick={() => { if (listing) load(listing.path) }}>{t('serverBrowser.refresh')}</button>
@@ -166,15 +172,15 @@ export function ServerVideoDialog({ multiple, folderImport = false, onClose, onP
     </div>}
     <div className={styles.actions}>
       <span className={styles.count}>{folderImport
-        ? t('serverBrowser.folderCount', { count: videoCount })
+        ? t('serverBrowser.folderCount', { count: videoCount, dirs: dirCount })
         : t('serverBrowser.selected', { count: selectedCount })}</span>
       <button type="button" disabled={busy} onClick={onClose}>{t('serverBrowser.cancel')}</button>
       {folderImport ? <>
         {pendingFolder && <button type="button" disabled={folderBusy} onClick={() => onPicked(pendingFolder)}>
           {t('serverBrowser.addImported', { count: pendingFolder.length })}
         </button>}
-        <button type="button" className={styles.primary} disabled={!videoCount || busy} onClick={() => void importFolder()}>
-          {folderBusy ? t('serverBrowser.folderImporting') : t('serverBrowser.importFolder', { count: videoCount })}
+        <button type="button" className={styles.primary} disabled={!folderHasContent || busy} onClick={() => void importFolder()}>
+          {folderBusy ? t('serverBrowser.folderImporting') : t('serverBrowser.importFolder')}
         </button>
       </> : <button type="button" disabled={!selectedCount || busy} onClick={() => void confirm()}>
         {importing ? t('serverBrowser.importing', { current: importing.current, total: importing.total })

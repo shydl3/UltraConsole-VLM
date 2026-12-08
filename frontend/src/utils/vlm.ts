@@ -1,7 +1,7 @@
 import type { EventsConfig } from '../api/contracts'
 import type { VlmParameters } from './vlmParameters'
 
-export type RuleCategory = 'poi_event' | 'forced_passage' | 'integrity'
+export type RuleCategory = 'poi_event' | 'forced_passage' | 'integrity' | 'guard_behavior'
 export type VlmEventDefinition = {
   id: string; description: string; enabled?: boolean; category?: RuleCategory
   poiIds?: string[]; cueIds?: string[]; integrityIds?: string[]; triggerKinds?: string[]
@@ -11,6 +11,7 @@ export type VlmProgress = {
   stage?: string; sampledFrames?: number; candidateCount?: number; trackingFraction?: number
   mediaTimeSec?: number; completedRequests?: number; totalRequests?: number; failedRequests?: number
   currentSegment?: number; segmentCount?: number; zoneCount?: number; integrityFraction?: number
+  behaviorSamples?: number; behaviorCompleted?: number; behaviorRules?: number
   truncated?: boolean; truncatedAtSec?: number | null; truncationReason?: string | null
   truncationError?: string; timestampFallbackFrames?: number
 }
@@ -24,6 +25,8 @@ export type VlmRun = {
     timestampFallbackFrames?: number
   }
   parameters?: VlmParameters
+  /** Manually drawn guard exemplars frozen into this run. */
+  guardReferences?: { id: string; label: string; imageUrl: string }[]
   videoDurationSec?: number | null
   durationSec?: number | null
   phaseSeconds?: Record<string, number>
@@ -44,6 +47,7 @@ export type VlmIntegrityEvidence = {
   changed?: boolean; sampleCount?: number; baselineSec?: number | null
   before?: string; after?: string; diff?: string; context?: string
 }
+export type VlmGuard = { trackId?: number | null; description: string }
 export type VlmResult = {
   resultId: string; trackId?: number | null; trackSegmentId?: string; poiId: string; poiKind?: string; triggerSec: number
   cueId?: string; cueLabel?: string; pairIndex?: number | null
@@ -51,6 +55,11 @@ export type VlmResult = {
   inferenceStatus: string; modelDecisionConfidence: number | null; reason: string; error?: string
   modelDecision?: string; videoDescription?: string | null; deterministicDecision?: string
   eventCriteria?: string[]; conditions?: VlmCondition[]
+  /** Sampled behavior clips carry their own window, guards and sample index. */
+  window?: { startSec: number; endSec: number }
+  sampleIndex?: number
+  guards?: VlmGuard[]
+  combinedModelDecision?: string
   cueEvidence?: {
     cueIds: string[]; state: string; onsetSec: number | null
     triggerCueId?: string; cueLabel?: string; pairIndex?: number | null
@@ -63,7 +72,7 @@ export type VlmResult = {
   segments?: { previewPath?: string; reason?: string; videoDescription?: string | null; decision?: string; conditions?: VlmCondition[]; rawOutputPath?: string; sampleManifest?: string; window: { startSec: number; endSec: number } }[]
 }
 
-export const activeVlm = (state: string) => ['queued', 'tracking', 'cues', 'integrity', 'detect', 'understanding', 'cancelling'].includes(state)
+export const activeVlm = (state: string) => ['queued', 'tracking', 'cues', 'integrity', 'detect', 'behavior', 'understanding', 'cancelling'].includes(state)
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 
@@ -82,6 +91,7 @@ export function vlmProgress(run: Pick<VlmRun, 'state'> & { progress?: VlmProgres
     case 'segment': return { percent: 4, stage: 'segment' }
     case 'tracking': return { percent: Math.round(tracking), stage: 'tracking' }
     case 'cues': return { percent: 46, stage: 'cues' }
+    case 'behavior': return { percent: 46, stage: 'behavior' }
     case 'integrity': return { percent: Math.round(50 + 4 * clamp(p.integrityFraction ?? 0, 0, 1)), stage: 'integrity' }
     case 'detect': {
       if (p.integrityFraction !== undefined) {

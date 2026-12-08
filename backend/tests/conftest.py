@@ -19,6 +19,8 @@ def _isolate_vlm_data_root(tmp_path, monkeypatch):
     from app import vlm_api
 
     monkeypatch.setattr(vlm_api, "DATA_ROOT", tmp_path / "vlm-data")
+    # Tests must not depend on which external drives happen to be mounted here.
+    monkeypatch.setattr(vlm_api, "BROWSE_MOUNTS", False)
 
 
 @pytest.fixture

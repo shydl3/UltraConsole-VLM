@@ -63,14 +63,18 @@
     "preparingUpload": "This format needs a compatible preview. Converting on the server…",
     "preparingConvert": "Preparing a compatible preview (video only; H.264 is remuxed instantly, long HEVC recordings may take minutes):",
     "prepareError": "Could not prepare video preview:",
-    "prepareCancelled": "Preview cancelled. Select the video again to retry."
+    "prepareCancelled": "Preview cancelled. Select the video again to retry.",
+    "drawGuard": "Outline a guard",
+    "guardHint": "Outline one security guard in the current frame (three points, then click the first one). The server crops it into the exemplar image that guard-behavior rules use to recognize guards.",
+    "guardNeedVideo": "Select a video before outlining a guard.",
+    "guardFailed": "Saving the guard reference failed: "
   },
   "serverBrowser": {
     "title": "Select Videos from the Server",
     "titleMultiple": "Add Videos from the Server",
     "titleFolder": "Batch process: select a folder",
-    "hint": "Only videos inside the server directory {{root}} can be browsed (change it via VLM_BROWSE_ROOT in backend/.env). Selections are registered by reference; nothing is uploaded through the browser.",
-    "folderHint": "Open the target folder, then import every video in it with one click (current folder only; subfolders are not walked). Make sure all recordings share the exact same camera angle; regions are drawn once.",
+    "hint": "Only allowed server directories can be browsed: by default the home directory plus mounted external drives (block devices under /mnt, /media, /run/media); set VLM_BROWSE_ROOT in backend/.env to one or more directories (colon-separated). Selections are registered by reference; nothing is uploaded through the browser.",
+    "folderHint": "Open the target folder, then import every video in it and in all of its subfolders with one click. Opening a folder only lists that folder; its subfolders are never walked. Make sure all recordings share the exact same camera angle; regions are drawn once.",
     "parent": "Up",
     "refresh": "Refresh",
     "loading": "Reading directory…",
@@ -79,15 +83,16 @@
     "selected": "{{count}} selected",
     "confirm": "Confirm",
     "importing": "Registering {{current}}/{{total}}…",
-    "folderCount": "{{count}} videos in this folder",
-    "importFolder": "Import this folder ({{count}} videos)",
-    "folderImporting": "Importing this folder…",
+    "folderCount": "{{count}} videos · {{dirs}} subfolders here (import includes every subfolder)",
+    "importFolder": "Import this folder and subfolders",
+    "folderImporting": "Importing this folder and its subfolders…",
     "folderPartial": "Imported {{count}} videos; failures are listed below. Add the imported videos or retry.",
-    "folderEmpty": "This folder has no importable video files.",
+    "folderEmpty": "This folder and its subfolders have no importable video files.",
     "folderErrors": "{{count}} files failed to import:",
-    "folderTruncated": "Too many files; only the first {{count}} videos were imported.",
+    "folderTruncated": "Too many files; only the first {{count}} videos were imported (raise VLM_FOLDER_IMPORT_LIMIT).",
     "addImported": "Add the {{count}} imported videos",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "rootsHint": "These are the server locations you may browse (home directory and mounted external drives). Open one to list its contents."
   },
   "monitor": {
     "reset": "Reset",
@@ -240,7 +245,14 @@
     "conditionYes": "met",
     "conditionNo": "not met",
     "conditionUnknown": "unknown",
-    "evidenceAt": "evidence @"
+    "evidenceAt": "evidence @",
+    "behavior": "Sampling plan",
+    "guardTitle": "Guard reference",
+    "guardHint": "Guard-behavior rules bind no region; they only use these exemplar images to recognize guards. One batch shares them.",
+    "guardEmpty": "No guard outlined yet. Use “Outline a guard” in the video toolbar above and circle one security guard in the frame.",
+    "guardRemove": "Remove",
+    "guardCount": "{{count}} guard reference(s)",
+    "behaviorSamples": "Sampled clips"
   },
   "vlmCue": {
     "title": "Signal ROI thresholds",
@@ -314,7 +326,17 @@
     "yes": "Yes",
     "no": "No",
     "lowOutputBudget": "Your saved output limit is below the recommendation for detailed descriptions and may truncate answers.",
-    "useOutputBudget": "Use recommended output limit"
+    "useOutputBudget": "Use recommended output limit",
+    "behaviorGroup": "Guard-behavior sampling",
+    "behaviorHint": "Only used by enabled guard-behavior rules: random clips are drawn from the person-present timeline. Clips never overlap and the seed is recorded in the run.",
+    "behaviorSampleRatio": "Sample ratio",
+    "behaviorSampleRatioHint": "Share of the person-present timeline that is sampled; 0.1 means about 10%.",
+    "behaviorClipSec": "Clip length (s)",
+    "behaviorClipSecHint": "Length of one sampled clip; 5 seconds is usually enough for sleeping or phone use.",
+    "behaviorMaxSamples": "Max clips",
+    "behaviorMaxSamplesHint": "Cost gate: extra clips are dropped and the run is marked; 0 disables the limit.",
+    "behaviorSeed": "Random seed",
+    "behaviorSeedHint": "0 draws a fresh seed per run; a fixed value reproduces the same clips."
   },
   "library": {
     "title": "Records & videos",
@@ -417,7 +439,11 @@
     "playbackBuilding": "Building playback proxy {{progress}}%",
     "playbackReady": "Playback proxy in use (faststart + 1s keyframes); seeking is much faster.",
     "playbackRetry": "Retry playback proxy",
-    "playbackHint": "One-off transcode; seeking becomes near-instant afterwards. The original video and results stay untouched."
+    "playbackHint": "One-off transcode; seeking becomes near-instant afterwards. The original video and results stay untouched.",
+    "behaviorSample": "Sampled clip #{{index}}",
+    "guards": "Confirmed guards",
+    "noGuards": "The model confirmed no guard",
+    "combinedDecision": "Model verdict for the whole clip"
   },
   "eventRules": {
     "title": "Event definitions",
@@ -515,6 +541,11 @@
     "notReady": "Enable 1–30 valid rules and configure compatible POIs or integrity zones.",
     "saveAndStart": "Save rules and start analysis",
     "snapshot": "Event definitions used for this analysis",
-    "legacy": "Historical configuration"
+    "legacy": "Historical configuration",
+    "behavior.sample": "Random sampled clip",
+    "category.guard_behavior": "Guard behavior",
+    "categoryHint.guard_behavior": "Binds no region; random clips from the person-present timeline are judged with the guard reference image.",
+    "guardNoRegion": "No region needed",
+    "guardManaged": "Uses {{count}} guard reference(s)"
   }
 }

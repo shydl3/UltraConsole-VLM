@@ -57,6 +57,9 @@ def phase_timeout(phase: str, config: dict, run_dir: Path) -> float:
     duration = float(config["video"]["durationSec"])
     if phase == "segment":
         return max(3600.0, duration)
+    if phase == "behavior":
+        # Planning only reads observations.sqlite; it never decodes the recording.
+        return max(3600.0, duration)
     if phase == "tracking":
         return max(86400.0, duration * 4)
     if phase in ("cues", "integrity"):
@@ -86,6 +89,11 @@ def phases_for(config: dict) -> list[tuple[str, str]]:
             phases.append(("cues", config["posePython"]))
         elif has_integrity:
             phases.append(("integrity", config["posePython"]))
+    # Sampled guard-behavior clips are planned from the finished tracking pass;
+    # runs without such rules keep their previous phase list untouched.
+    if any(event.get("category") == "guard_behavior" and event.get("enabled", True)
+           for event in config["request"].get("events", [])):
+        phases.append(("behavior", config["posePython"]))
     phases.append(("understanding", config["qwenPython"]))
     return phases
 

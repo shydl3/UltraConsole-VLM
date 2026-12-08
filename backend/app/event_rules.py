@@ -16,6 +16,7 @@ from .vlm_jobs import (
     AnalysisParameters,
     CueDefinition,
     EventDefinition,
+    GuardReference,
     Identifier,
     IntegrityZone,
     Poi,
@@ -44,6 +45,52 @@ PRESET_INTEGRITY_RULE = {
     "criteria": [],
     "uncertainWhen": [],
 }
+
+# Built-in guard-behavior rules: they are judged on randomly sampled clips and need
+# a manually drawn guard exemplar instead of any drawn region. Editable like any
+# other rule, but their category and trigger stay fixed.
+PRESET_GUARD_RULES = [
+    {
+        "id": "guard_sleeping",
+        "name": "安保人员睡觉",
+        "description": "安保人员是否处于睡觉或打瞌睡状态",
+        "enabled": False,
+        "category": "guard_behavior",
+        "poiIds": [],
+        "cueIds": [],
+        "integrityIds": [],
+        "triggerKinds": ["behavior.sample"],
+        "cueDedupeSec": 3.0,
+        "preSeconds": 0,
+        "postSeconds": 5,
+        "criteria": [
+            "画面中存在可确认的安保人员",
+            "该安保人员处于睡姿或打瞌睡姿态（头部低垂、后仰或趴在桌面）",
+            "片段内该姿态持续未见明显动作",
+        ],
+        "uncertainWhen": ["无法确认是否为安保人员", "关键姿态被遮挡或画面过暗"],
+    },
+    {
+        "id": "guard_phone",
+        "name": "安保人员玩手机",
+        "description": "安保人员是否在玩手机",
+        "enabled": False,
+        "category": "guard_behavior",
+        "poiIds": [],
+        "cueIds": [],
+        "integrityIds": [],
+        "triggerKinds": ["behavior.sample"],
+        "cueDedupeSec": 3.0,
+        "preSeconds": 0,
+        "postSeconds": 5,
+        "criteria": [
+            "画面中存在可确认的安保人员",
+            "该安保人员手持手机或其他手持屏幕设备",
+            "其视线或注意力集中在该设备上",
+        ],
+        "uncertainWhen": ["无法确认是否为安保人员", "手部或设备被遮挡看不清"],
+    },
+]
 
 
 class Rule(EventDefinition):
@@ -94,13 +141,15 @@ class ManagedRun(AnalysisParameters):
     pois: list[Poi] = Field(default_factory=list, max_length=50)
     cues: list[CueDefinition] = Field(default_factory=list, max_length=20)
     integrityZones: list[IntegrityZone] = Field(default_factory=list, max_length=20)
+    # Manually drawn guard exemplars shared by every video of one batch.
+    guardReferenceIds: list[Identifier] = Field(default_factory=list, max_length=10)
     selections: list[Selection] = Field(min_length=1, max_length=30)
     revision: int = Field(ge=0)
 
     @model_validator(mode="after")
     def has_targets(self):
-        if not self.pois and not self.integrityZones:
-            raise ValueError("At least one POI or integrity zone is required")
+        if not self.pois and not self.integrityZones and not self.guardReferenceIds:
+            raise ValueError("At least one POI, integrity zone or guard reference is required")
         return self
 
 
@@ -147,6 +196,16 @@ def _load(root: Path):
         if "cueDedupeSec" not in row:
             row["cueDedupeSec"] = 3.0
             changed = True
+    # Guard-behavior presets ship with the product; existing libraries gain them once.
+    # They stay disabled until an operator draws a guard exemplar, so enabling them is
+    # always a deliberate choice and never breaks an existing rule selection.
+    if value["rules"]:
+        known = {row["id"] for row in value["rules"]}
+        for preset in PRESET_GUARD_RULES:
+            if preset["id"] not in known:
+                now = time.time()
+                value["rules"].append({**preset, "version": 1, "createdAt": now, "updatedAt": now})
+                changed = True
     # The bundled forced-passage template now means the signal-triggered rule.
     # Convert that one id in place (test libraries only) and bump its version so
     # a stale editor cannot submit the old POI bindings against the new meaning.
@@ -255,6 +314,22 @@ def _bind_forced_passage(request: ManagedRun, selection: Selection, event: dict,
     event["integrityIds"] = []
 
 
+def _guard_references(root: Path, ids: list[str]) -> list[GuardReference]:
+    """Resolve drawn guard exemplars to the cropped images stored for this data root."""
+    folder = root / "guard-refs"
+    references = []
+    for identifier in ids:
+        meta_path = folder / f"{identifier}.json"
+        if not meta_path.is_file():
+            raise HTTPException(422, f"安保人员参考图不存在或已删除：{identifier} / Guard reference not found: {identifier}")
+        meta = vlm_jobs.read_json(meta_path)
+        image = folder / str(meta.get("fileName") or f"{identifier}.jpg")
+        if not image.is_file():
+            raise HTTPException(422, f"安保人员参考图文件缺失：{identifier} / Guard reference image is missing: {identifier}")
+        references.append(GuardReference(id=identifier, label=str(meta.get("label") or ""), imagePath=str(image)))
+    return references
+
+
 def resolve(root: Path, request: ManagedRun):
     with transaction(root):
         library = _load(root)
@@ -276,10 +351,17 @@ def resolve(root: Path, request: ManagedRun):
                 raise HTTPException(422, f"Rule references an unknown cue: {row['name']}")
             if set(selection.integrityIds) - {z.id for z in request.integrityZones}:
                 raise HTTPException(422, f"Rule references an unknown integrity zone: {row['name']}")
-            if not request.pois and request.integrityZones and event["category"] != "integrity":
+            if not request.pois and request.integrityZones and event["category"] not in ("integrity", "guard_behavior"):
                 raise HTTPException(
                     422, f"当前仅绘制了完整性区，只能启用完整性规则：{row['name']} 需要计数线/计数区")
-            if event["category"] == "forced_passage":
+            if event["category"] == "guard_behavior":
+                # Sampled clips bind no region; the drawn exemplar is the only input.
+                event["triggerKinds"] = ["behavior.sample"]
+                event["poiIds"], event["cueIds"], event["integrityIds"] = [], [], []
+                if not request.guardReferenceIds:
+                    raise HTTPException(422, f"安保行为规则需要至少一张安保人员参考图：{row['name']} / "
+                                             "Guard-behavior rules need a guard reference")
+            elif event["category"] == "forced_passage":
                 _bind_forced_passage(request, selection, event, row["name"])
             elif event["category"] == "integrity":
                 event["triggerKinds"] = ["integrity.change"]
@@ -311,9 +393,10 @@ def resolve(root: Path, request: ManagedRun):
             snapshots.append({"id": PRESET_INTEGRITY_ID, "name": source["name"],
                               "version": preset_row["version"] if preset_row else None,
                               "event": copy.deepcopy(preset)})
-        values = request.model_dump(exclude={"revision", "selections"})
+        values = request.model_dump(exclude={"revision", "selections", "guardReferenceIds"})
+        references = _guard_references(root, request.guardReferenceIds)
         try:
-            run = RunRequest.model_validate({**values, "events": events})
+            run = RunRequest.model_validate({**values, "guardReferences": references, "events": events})
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return run, {"libraryRevision": library["revision"], "rules": snapshots}

@@ -54,7 +54,12 @@ export type IntegrityRegion = {
   confirmSec?: number; edgeWeight?: number; minBlobRatio?: number; alignTolerance?: number
   ignoreDetections?: boolean; vlmReview?: boolean
 }
-export type EventsConfig = { lines: CountingLine[]; zones: CountingZone[]; cues?: SignalRegion[]; integrity?: IntegrityRegion[]; classes?: string[] }
+/** A manually outlined security guard; the server crops it into the exemplar image. */
+export type GuardReference = {
+  id: string; label?: string; videoId: string; timeSec: number; polygon: RoiPointXY[]
+  imageUrl: string; width?: number; height?: number; createdAt?: number
+}
+export type EventsConfig = { lines: CountingLine[]; zones: CountingZone[]; cues?: SignalRegion[]; integrity?: IntegrityRegion[]; guardReferences?: GuardReference[]; classes?: string[] }
 export type EventEntry = {
   source?: 'video'
   mediaTime?: number

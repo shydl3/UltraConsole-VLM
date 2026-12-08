@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import mimetypes
 import os
 import re
@@ -36,10 +37,22 @@ SOURCE_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quickti
                 ".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".webm": "video/webm",
                 ".ts": "video/mp2t", ".mts": "video/mp2t", ".m2ts": "video/mp2t",
                 ".mpg": "video/mpeg", ".mpeg": "video/mpeg"}
-# Server-side file picker root for remote deployments: the browser must not open
-# a local file dialog for videos that already live on this machine.
-BROWSE_ROOT = Path(os.environ.get("VLM_BROWSE_ROOT", str(Path.home()))).expanduser().resolve()
+# Server-side file picker roots for remote deployments: the browser must not open
+# a local file dialog for videos that already live on this machine. Several roots
+# may be configured as a path-separated list; without configuration the picker
+# starts at the home directory and adds mounted external drives.
+BROWSE_ROOT = os.environ.get("VLM_BROWSE_ROOT", str(Path.home()))
 BROWSE_LIMIT = 500
+# Removable/external drives are mounted under these directories by convention;
+# any other location must be configured explicitly so system mounts stay hidden.
+EXTERNAL_MOUNT_DIRS = ("/mnt", "/media", "/run/media")
+MOUNTS_FILE = Path("/proc/mounts")
+BROWSE_MOUNTS = os.environ.get("VLM_BROWSE_MOUNTS", "1") == "1"
+PSEUDO_FILESYSTEMS = {"tmpfs", "devtmpfs", "overlay", "squashfs", "ramfs"}
+# Folder imports walk the whole subtree, so one camera tree can hold far more
+# recordings than a single listing. Cap the files examined in one call and
+# report truncation instead of silently dropping recordings; 0 = unlimited.
+FOLDER_IMPORT_LIMIT = int(os.environ.get("VLM_FOLDER_IMPORT_LIMIT", "2000"))
 router = APIRouter(prefix="/api/vlm", tags=["vlm"])
 # In-flight chunked uploads: uploadId -> {dest, suffix, filename, received, size}
 _pending_uploads: dict[str, dict] = {}
@@ -208,36 +221,104 @@ class VideoImport(BaseModel):
     path: str = Field(min_length=1, max_length=2048)
 
 
+class GuardReferenceCreate(BaseModel):
+    videoId: str = Field(min_length=1, max_length=80)
+    timeSec: float = Field(default=0, ge=0)
+    points: list[tuple[float, float]] = Field(min_length=3, max_length=100)
+    label: str = Field(default="", max_length=200)
+
+
+def _guard_reference_dir() -> Path:
+    return DATA_ROOT / "guard-refs"
+
+
+def _guard_reference_id(reference_id: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", reference_id):
+        raise HTTPException(400, "Invalid identifier")
+    return reference_id
+
+
 class FolderImport(BaseModel):
     path: str = Field(min_length=1, max_length=2048)
 
 
-def _browse_root() -> Path:
-    root = Path(BROWSE_ROOT).expanduser()
+def _external_mounts() -> list[Path]:
+    """Readable external drives mounted under the conventional mount directories."""
     try:
-        return root.resolve(strict=True)
+        lines = MOUNTS_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        raise HTTPException(500, "Configured VLM_BROWSE_ROOT does not exist") from None
+        return []
+    bases = [Path(base) for base in EXTERNAL_MOUNT_DIRS]
+    mounts: list[Path] = []
+    for line in lines:
+        parts = line.split()
+        # Only real block devices; network shares and pseudo filesystems stay out.
+        if len(parts) < 3 or not parts[0].startswith("/dev/") or parts[2] in PSEUDO_FILESYSTEMS:
+            continue
+        point = Path(parts[1].replace("\\040", " "))
+        if not any(point == base or base in point.parents for base in bases):
+            continue
+        try:
+            resolved = point.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved.is_dir() and os.access(resolved, os.R_OK | os.X_OK):
+            mounts.append(resolved)
+    return mounts
+
+
+def _browse_roots() -> list[Path]:
+    """Every directory the picker may open, configured roots first."""
+    configured = [BROWSE_ROOT] if isinstance(BROWSE_ROOT, Path) else str(BROWSE_ROOT).split(os.pathsep)
+    roots: list[Path] = []
+    for value in configured:
+        if not str(value).strip():
+            continue
+        try:
+            roots.append(Path(value).expanduser().resolve(strict=True))
+        except OSError:
+            raise HTTPException(500, "Configured VLM_BROWSE_ROOT does not exist") from None
+    if BROWSE_MOUNTS:
+        roots.extend(_external_mounts())
+    unique, seen = [], set()
+    for root in roots:
+        if root not in seen:
+            seen.add(root)
+            unique.append(root)
+    return unique
 
 
 def _under_root(target: Path) -> Path:
-    root = _browse_root()
     try:
         resolved = target.expanduser().resolve(strict=True)
     except OSError:
         raise HTTPException(404, "Path not found") from None
-    if resolved != root and root not in resolved.parents:
-        raise HTTPException(400, "Path is outside the configured browse root (VLM_BROWSE_ROOT)")
-    return resolved
+    for root in _browse_roots():
+        if resolved == root or root in resolved.parents:
+            return resolved
+    raise HTTPException(400, "Path is outside the configured browse roots (VLM_BROWSE_ROOT)")
 
 
 @router.get("/browse")
 def browse(path: str = Query(default="", max_length=2048)):
-    """List one directory of server-local videos for the remote file picker."""
-    folder = _under_root(Path(path) if path else _browse_root())
+    """List one directory of server-local videos for the remote file picker.
+
+    Only the requested directory is read: opening a folder never walks its
+    subfolders, so huge camera trees cost nothing until they are imported.
+    """
+    roots = _browse_roots()
+    if not path:
+        if len(roots) > 1:
+            # Several roots: start at a virtual list of roots instead of guessing one.
+            return {"root": "", "path": "", "parent": None,
+                    "dirs": [{"name": str(root), "path": str(root)} for root in roots],
+                    "files": [], "truncated": False}
+        folder = root = roots[0]
+    else:
+        folder = _under_root(Path(path))
+        root = next(candidate for candidate in roots if folder == candidate or candidate in folder.parents)
     if not folder.is_dir():
         raise HTTPException(400, "Not a directory")
-    root = _browse_root()
     try:
         candidates = sorted(folder.iterdir(), key=lambda item: item.name.lower())
     except OSError:
@@ -262,8 +343,12 @@ def browse(path: str = Query(default="", max_length=2048)):
             stat = candidate.stat()
             files.append({"name": candidate.name, "path": str(candidate),
                           "size": stat.st_size, "mtime": stat.st_mtime})
-    return {"root": str(root), "path": str(folder),
-            "parent": None if folder == root else str(folder.parent),
+    if folder != root:
+        parent = str(folder.parent)
+    else:
+        # An empty parent means "back to the root list"; null means "top level".
+        parent = "" if len(roots) > 1 else None
+    return {"root": str(root), "path": str(folder), "parent": parent,
             "dirs": dirs, "files": files, "truncated": len(dirs) + len(files) >= BROWSE_LIMIT}
 
 
@@ -335,43 +420,76 @@ def import_video(request: VideoImport):
     return _import_source(_under_root(Path(request.path)), _upload_index())
 
 
+def _walk_videos(folder: Path, limit: int):
+    """Every allowed video under ``folder``, subfolders included.
+
+    Directory links are followed only while they stay inside the selected folder
+    and a visited set stops link cycles, so a tree can never walk out of the
+    operator's choice or loop forever. Hidden entries are skipped like the
+    browser listing and an unreadable subfolder never aborts the walk.
+
+    Returns ``(videos, dir_count, truncated)``; videos are ``(relative path, path)``
+    sorted by relative path so recordings sharing a file name stay distinguishable.
+    """
+    videos: list[tuple[str, Path]] = []
+    pending, visited = [folder], {folder}
+    truncated = False
+    while pending and not truncated:
+        current = pending.pop()
+        try:
+            entries = sorted(current.iterdir(), key=lambda item: item.name.lower())
+        except OSError:
+            continue  # unreadable subfolder: report nothing instead of failing the batch
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            try:
+                resolved = entry.resolve(strict=True)
+            except OSError:
+                continue  # broken symlink
+            if resolved != folder and folder not in resolved.parents:
+                continue  # link that leaves the selected folder
+            if resolved.is_dir():
+                if resolved not in visited:
+                    visited.add(resolved)
+                    pending.append(resolved)
+            elif resolved.is_file() and entry.suffix.lower() in ALLOWED_SUFFIXES:
+                if limit > 0 and len(videos) >= limit:
+                    truncated = True
+                    break
+                videos.append((entry.relative_to(folder).as_posix(), entry))
+    videos.sort(key=lambda item: item[0].lower())
+    return videos, len(visited) - 1, truncated
+
+
 @router.post("/videos/import-folder")
 def import_folder(request: FolderImport):
-    """Import every allowed video directly inside one server-side folder.
+    """Import every allowed video under one server-side folder, subfolders included.
 
-    Batch recordings from one camera share the same frame geometry, so the
-    caller draws regions once. Subfolders are not walked; unreadable or invalid
+    Batch recordings from one camera tree share the same frame geometry, so the
+    caller draws regions once. Names are relative to the chosen folder, so
+    recordings that share a file name stay distinguishable; unreadable or invalid
     files are reported individually and never abort the rest of the batch.
     """
     folder = _under_root(Path(request.path))
     if not folder.is_dir():
         raise HTTPException(400, "Not a directory")
-    try:
-        candidates = sorted(folder.iterdir(), key=lambda item: item.name.lower())
-    except OSError:
-        raise HTTPException(403, "Directory is not readable") from None
+    candidates, _dirs, truncated = _walk_videos(folder, FOLDER_IMPORT_LIMIT)
     videos, errors = [], []
     index = _upload_index()
-    truncated = False
-    for candidate in candidates:
-        if len(videos) + len(errors) >= BROWSE_LIMIT:
-            truncated = True
-            break
-        if candidate.name.startswith("."):
-            continue
+    for relative, candidate in candidates:
         try:
-            if not candidate.is_file() or candidate.suffix.lower() not in ALLOWED_SUFFIXES:
-                continue
             source = _under_root(candidate)
             meta = _import_source(source, index)
             videos.append({"videoId": meta["videoId"],
                            "fileName": meta.get("fileName") or source.name,
+                           "relativePath": relative,
                            "sizeBytes": meta.get("sizeBytes") or source.stat().st_size,
                            "reused": bool(meta.get("reused"))})
         except HTTPException as exc:
-            errors.append({"name": candidate.name, "error": str(exc.detail)})
+            errors.append({"name": relative, "error": str(exc.detail)})
         except Exception as exc:
-            errors.append({"name": candidate.name, "error": str(exc)})
+            errors.append({"name": relative, "error": str(exc)})
     return {"folder": str(folder), "videos": videos, "errors": errors, "truncated": truncated}
 
 
@@ -526,6 +644,89 @@ def video_thumbnail(video_id: str):
                         headers={"Cache-Control": "private, max-age=86400"})
 
 
+@router.post("/guard-references")
+def create_guard_reference(request: GuardReferenceCreate):
+    """Crop a manually drawn guard exemplar out of one frame of an uploaded video.
+
+    The model is not fine-tuned to recognize guards, so the operator outlines one
+    guard and this crop becomes the exemplar every sampled clip is compared with.
+    Cropping server-side keeps the original pixels and works for sources the
+    browser cannot play.
+    """
+    folder = directory("uploads", request.videoId)
+    meta = read_json(folder / "video.json")
+    source = folder / meta["sourceName"]
+    points = [(min(1.0, max(0.0, x)), min(1.0, max(0.0, y))) for x, y in request.points]
+    width, height = int(meta["width"]), int(meta["height"])
+    xs = [x for x, _y in points]
+    ys = [y for _x, y in points]
+    # Keep a little context around the outline so the uniform stays readable.
+    margin = int(0.02 * max(width, height))
+    x0 = max(0, int(min(xs) * width) - margin)
+    y0 = max(0, int(min(ys) * height) - margin)
+    x1 = min(width, int(math.ceil(max(xs) * width)) + margin)
+    y1 = min(height, int(math.ceil(max(ys) * height)) + margin)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        raise HTTPException(422, "安保人员参考框太小 / Guard reference outline is too small")
+    try:
+        from ultra_rules.vlm.sampling import source_images
+
+        rows = [{"frameIndex": 0, "mediaTimeSec": request.timeSec,
+                 "sourcePtsSec": float(meta.get("timeOriginSec") or 0) + request.timeSec}]
+        image = source_images(source, meta, rows)[0].convert("RGB")
+    except Exception as exc:
+        raise HTTPException(422, f"无法抽取安保参考帧 / Cannot extract the reference frame: {exc}") from exc
+    crop = image.crop((x0, y0, x1, y1))
+    identifier = uuid.uuid4().hex
+    target = _guard_reference_dir()
+    target.mkdir(parents=True, exist_ok=True)
+    file_name = f"{identifier}.jpg"
+    crop.save(target / file_name, format="JPEG", quality=90)
+    record = {"id": identifier, "label": request.label, "videoId": request.videoId, "timeSec": request.timeSec,
+              "points": [[round(x, 4), round(y, 4)] for x, y in points], "fileName": file_name,
+              "width": crop.width, "height": crop.height, "createdAt": time.time()}
+    write_json(target / f"{identifier}.json", record)
+    return {**record, "imageUrl": f"/api/vlm/guard-references/{identifier}/image"}
+
+
+@router.get("/guard-references")
+def list_guard_references():
+    """Drawn guard exemplars, newest first; unreadable records are skipped."""
+    target = _guard_reference_dir()
+    if not target.is_dir():
+        return []
+    records = []
+    for path in sorted(target.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True)[:50]:
+        try:
+            record = read_json(path)
+        except (OSError, ValueError):
+            continue
+        if (target / str(record.get("fileName") or "")).is_file():
+            records.append({**record, "imageUrl": f"/api/vlm/guard-references/{record['id']}/image"})
+    return records
+
+
+@router.get("/guard-references/{reference_id}/image")
+def guard_reference_image(reference_id: str):
+    path = _guard_reference_dir() / f"{_guard_reference_id(reference_id)}.jpg"
+    if not path.is_file():
+        raise HTTPException(404, "Guard reference not found")
+    return FileResponse(path, media_type="image/jpeg",
+                        headers={"Cache-Control": "private, max-age=86400"})
+
+
+@router.delete("/guard-references/{reference_id}")
+def delete_guard_reference(reference_id: str):
+    identifier = _guard_reference_id(reference_id)
+    removed = False
+    for suffix in (".json", ".jpg"):
+        path = _guard_reference_dir() / f"{identifier}{suffix}"
+        if path.is_file():
+            path.unlink()
+            removed = True
+    return {"ok": True, "removed": removed}
+
+
 @router.get("/runs")
 def list_runs(limit: int = Query(default=30, ge=1, le=200), active: bool = False,
               state: str | None = Query(default=None, max_length=32)):
@@ -585,6 +786,11 @@ def get_run(run_id: str):
             request["modelPath"] = config["modelPath"]
         result["parameters"] = AnalysisParameters.model_validate(
             {key: request[key] for key in AnalysisParameters.model_fields if key in request}).model_dump()
+        references = config.get("request", {}).get("guardReferences") or []
+        if references:
+            result["guardReferences"] = [{"id": reference["id"], "label": reference.get("label", ""),
+                                          "imageUrl": f"/api/vlm/guard-references/{reference['id']}/image"}
+                                         for reference in references]
     return result
 
 

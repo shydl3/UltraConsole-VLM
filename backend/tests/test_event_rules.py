@@ -302,7 +302,10 @@ def test_parameter_defaults_and_custom_values_reach_worker_snapshot(client, monk
     (folder / 'source.mp4').write_bytes(b'test')
     settings = {'modelPath': contract['models'][1]['path'], 'poseDevice': 'cpu', 'poseFps': 15, 'conf': .4, 'iou': .6, 'stableSeconds': .4,
                 'hysteresisPx': 10, 'maxGapSeconds': 2, 'sampleFps': 4, 'maxFrames': 48,
-                'maxPixels': 393216, 'maxNewTokens': 256, 'previewMode': 'lazy', 'dryRun': False}
+                'maxPixels': 393216, 'maxNewTokens': 256, 'previewMode': 'lazy', 'dryRun': False,
+                # Guard-behavior sampling keeps its defaults when the browser omits it.
+                **{key: contract['defaults'][key] for key in
+                   ('behaviorSampleRatio', 'behaviorClipSec', 'behaviorMaxSamples', 'behaviorSeed')}}
 
     def launch(run_dir, _python):
         # Check the exact persisted request consumed by the real worker.
@@ -442,3 +445,68 @@ def test_legacy_forced_passage_template_is_converted(client):
     again = client.get('/api/vlm/event-rules').json()
     assert again['revision'] == 3
     assert next(r for r in again['rules'] if r['id'] == 'forced_passage_unopposed')['version'] == 3
+
+
+def _guard_rule_row(library, identifier, **changes):
+    row = next(r for r in library['rules'] if r['id'] == identifier)
+    payload = {key: row[key] for key in ('id', 'name', 'description', 'enabled', 'category', 'triggerKinds',
+                                         'preSeconds', 'postSeconds', 'criteria', 'uncertainWhen')}
+    payload.update(changes)
+    return payload
+
+
+def _guard_payload(library, identifier='guard_sleeping', **changes):
+    item = next(r for r in library['rules'] if r['id'] == identifier)
+    return {'videoId': 'clip', 'revision': library['revision'],
+            'selections': [{'id': identifier, 'version': item['version'], 'poiIds': [], 'cueIds': [],
+                            'integrityIds': []}],
+            'pois': [], **changes}
+
+
+def _write_reference(identifier='ref1'):
+    folder = api.DATA_ROOT / 'guard-refs'
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f'{identifier}.jpg').write_bytes(b'\xff\xd8\xff\xd9')
+    jobs.write_json(folder / f'{identifier}.json', {'id': identifier, 'label': '门岗',
+                                                    'fileName': f'{identifier}.jpg'})
+
+
+def test_guard_presets_are_seeded_disabled_and_need_a_reference(client, monkeypatch):
+    library = client.get('/api/vlm/event-rules').json()
+    presets = {row['id']: row for row in library['rules'] if row['category'] == 'guard_behavior'}
+    # Shipped disabled: enabling them is deliberate and never breaks an existing selection.
+    assert set(presets) == {'guard_sleeping', 'guard_phone'}
+    assert all(row['enabled'] is False and row['triggerKinds'] == ['behavior.sample']
+               for row in presets.values())
+    # Idempotent: a second read must not append them twice.
+    assert client.get('/api/vlm/event-rules').json()['rules'] == library['rules']
+
+    enabled = save(client, [_guard_rule_row(library, 'guard_sleeping', enabled=True)]).json()
+    folder = api.DATA_ROOT / 'uploads/clip'
+    folder.mkdir(parents=True)
+    jobs.write_json(folder / 'video.json', {'fileName': 'clip.mp4', 'sourceName': 'source.mp4', 'sha256': 'abc'})
+    (folder / 'source.mp4').write_bytes(b'test')
+    launched = []
+    monkeypatch.setattr(jobs, 'launch', lambda run_dir, _python: launched.append(run_dir))
+
+    # Without a drawn exemplar nothing may start; an unknown id fails the same way.
+    assert client.post('/api/vlm/runs/from-rules', json=_guard_payload(enabled)).status_code == 422
+    assert client.post('/api/vlm/runs/from-rules',
+                       json=_guard_payload(enabled, guardReferenceIds=['missing'])).status_code == 422
+    assert launched == []
+
+    _write_reference()
+    response = client.post('/api/vlm/runs/from-rules', json=_guard_payload(enabled, guardReferenceIds=['ref1']))
+    assert response.status_code == 200, response.text
+    rid = response.json()['runId']
+    request = jobs.read_json(api.DATA_ROOT / f'runs/{rid}/request.json')['request']
+    # A guard-behavior run needs no drawn region at all.
+    assert request['pois'] == [] and request['integrityZones'] == []
+    assert request['guardReferences'][0]['id'] == 'ref1'
+    assert request['guardReferences'][0]['imagePath'].endswith('ref1.jpg')
+    assert request['events'][0]['category'] == 'guard_behavior'
+    assert request['events'][0]['triggerKinds'] == ['behavior.sample']
+    assert request['events'][0]['poiIds'] == []
+    run = client.get(f'/api/vlm/runs/{rid}').json()
+    assert run['guardReferences'] == [{'id': 'ref1', 'label': '门岗',
+                                       'imageUrl': '/api/vlm/guard-references/ref1/image'}]

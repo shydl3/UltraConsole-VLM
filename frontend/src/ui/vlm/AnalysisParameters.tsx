@@ -98,6 +98,10 @@ export function AnalysisParameters({ disabled, onChange }: { disabled: boolean; 
       </div>}
       <p className={styles.hint}>{t('vlmParameters.samplingHint')}</p>
       <p className={styles.hint}>{t('vlmParameters.windowHint')}</p>
+      <details><summary>{t('vlmParameters.behaviorGroup')}</summary>
+        <p className={styles.hint}>{t('vlmParameters.behaviorHint')}</p>
+        <div className={styles.parameterGrid}>{(['behaviorSampleRatio', 'behaviorClipSec', 'behaviorMaxSamples', 'behaviorSeed'] as const).map(input)}</div>
+      </details>
       <details><summary>{t('vlmParameters.advanced')}</summary>
         <div className={styles.parameterGrid}>{(['conf', 'iou', 'stableSeconds', 'hysteresisPx', 'maxGapSeconds'] as const).map(input)}</div>
       </details>

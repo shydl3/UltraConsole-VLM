@@ -104,6 +104,13 @@
   box-shadow: 0 0 10px rgba(255, 193, 7, 0.28), var(--shadow-inset);
 }
 
+.toolbar .toolGuard {
+  border-color: rgba(178, 102, 255, 0.85);
+  color: #b266ff;
+  background: rgba(178, 102, 255, 0.14);
+  box-shadow: 0 0 10px rgba(178, 102, 255, 0.28), var(--shadow-inset);
+}
+
 .meta {
   font-family: ui-monospace, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
   color: var(--fg-2);

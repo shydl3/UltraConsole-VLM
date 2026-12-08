@@ -20,7 +20,15 @@ def prepare(run_dir: Path, request: RunRequest, source: Path, video: dict, data_
     # Validate before creating a run or starting expensive tracking.
     # Preview-only runs do not load a VLM and remain usable without weights.
     model_path = str(Path(request.modelPath).expanduser().resolve()) if request.dryRun else validate_model_path(request.modelPath)
-    request = request.model_copy(update={"modelPath": model_path})
+    # Guard exemplars are drawn once and reused by every run of a batch, so the
+    # paths are frozen here; a missing image must fail before tracking starts.
+    references = [reference.model_copy(update={"imagePath": str(Path(reference.imagePath).expanduser().resolve())})
+                  for reference in request.guardReferences]
+    if not request.dryRun:
+        missing = [reference.imagePath for reference in references if not Path(reference.imagePath).is_file()]
+        if missing:
+            raise ValueError(f"Guard reference image not found: {missing[0]}")
+    request = request.model_copy(update={"modelPath": model_path, "guardReferences": references})
     run_dir.mkdir(parents=True, exist_ok=False)
     pose_python = os.environ.get("VLM_POSE_PYTHON", sys.executable)
     config = {"request": request.model_dump(), "sourcePath": str(source.resolve()), "video": video,
@@ -48,7 +56,7 @@ def prepare(run_dir: Path, request: RunRequest, source: Path, video: dict, data_
 def main():
     parser = argparse.ArgumentParser(description="POI-triggered Qwen3-VL offline analysis")
     sub = parser.add_subparsers(dest="command", required=True)
-    for phase in ("segment", "tracking", "cues", "integrity", "detect", "understanding", "reprocess"):
+    for phase in ("segment", "tracking", "cues", "integrity", "detect", "behavior", "understanding", "reprocess"):
         sub.add_parser(phase).add_argument("--run-dir", type=Path, required=True)
     analyze = sub.add_parser("analyze")
     analyze.add_argument("--input", type=Path, required=True)
@@ -77,6 +85,9 @@ def main():
     elif args.command == "detect":
         from .combined import analyze_run
         analyze_run(args.run_dir)
+    elif args.command == "behavior":
+        from .behavior import run_behavior_phase
+        run_behavior_phase(args.run_dir)
     elif args.command == "understanding":
         from .qwen_worker import understand
         understand(args.run_dir)

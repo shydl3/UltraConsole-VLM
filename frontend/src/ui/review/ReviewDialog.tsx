@@ -40,7 +40,7 @@ export function ReviewDialog({ target, onClose, standalone = false }: {
   // preview exists.
   const duration = data.run?.durationSec ?? null
   const videoDuration = data.run?.videoDurationSec ?? null
-  const phaseOrder = ['segment', 'tracking', 'detect', 'cues', 'integrity', 'understanding']
+  const phaseOrder = ['segment', 'tracking', 'detect', 'cues', 'integrity', 'behavior', 'understanding']
   const phaseEntries = Object.entries(data.run?.phaseSeconds ?? {})
     .filter(([, seconds]) => Number.isFinite(seconds) && seconds > 0)
     .sort(([a], [b]) => phaseOrder.indexOf(a) - phaseOrder.indexOf(b))

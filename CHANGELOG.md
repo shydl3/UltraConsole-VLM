@@ -4,6 +4,31 @@
 
 ---
 
+## 2026-12-08
+
+### 批量导入支持嵌套目录
+
+- `POST /api/vlm/videos/import-folder` 改为递归导入所选文件夹及其全部子目录中的视频；仅跟随仍位于所选文件夹内的目录链接，并用已访问集合阻断链接环。
+- **打开目录只读取该目录自身**：`GET /api/vlm/browse` 不做任何递归统计（原先的 `GET /api/vlm/folder-scan` 已移除），大目录树在浏览阶段零额外开销；遍历只发生在点击导入时。
+- 新增 `VLM_FOLDER_IMPORT_LIMIT`（默认 2000，0 = 不限）：超过时截断并在响应与界面中标记；每个视频额外返回 `relativePath`，同名文件可区分，批量列表显示相对路径。
+- 处理记录仍按单视频任务生成，任务队列与记录体系不变。
+
+### 服务器文件浏览支持多个根目录与外部挂载盘
+
+- `VLM_BROWSE_ROOT` 支持配置一个或多个目录（冒号分隔）；未配置时默认为用户主目录，并自动追加 `/mnt`、`/media`、`/run/media` 下已挂载的块设备（外部硬盘），`VLM_BROWSE_MOUNTS=0` 可关闭自动发现。
+- 存在多个根目录时，浏览窗口顶部先列出这些位置；伪文件系统、网络共享与系统盘不会暴露，任何根目录之外的路径仍返回 400。
+
+### 安保人员行为检测（随机抽样）
+
+- 新增规则类别 `guard_behavior` 与触发类型 `behavior.sample`；内置「安保人员睡觉」「安保人员玩手机」两条预设规则（默认停用，规则库幂等迁移）。
+- 新增 `behavior` 阶段（`Rules/src/ultra_rules/vlm/behavior.py`）：读取 `observations.sqlite` 的“有人时段”，按 `behaviorSampleRatio`（默认 0.1）与 `behaviorClipSec`（默认 5s）分层随机抽取互不重叠的片段，冻结到 `behavior-samples.json`（含随机种子，`behaviorMaxSamples` 为成本闸门）。
+- 新增 `build_behavior_sample()`：不画 POI，框出片段内所有人物，并按参考图颜色直方图标出“疑似安保”（仅提示，不做过滤）；`guard_prompt()` 让一次推理同时判定所有启用的安保规则，再按规则拆分结果行。
+- `Qwen.infer()` 支持附带安保参考图；`RunRequest` 允许无 POI、无完整性区的安保行为任务，但必须提供至少一张参考图（否则 422）。
+- 新增安保参考图接口：`POST/GET/DELETE /api/vlm/guard-references` 与 `GET /api/vlm/guard-references/{id}/image`（服务端按时间 seek 抽帧并裁剪）；`GET /runs/{id}` 返回本次任务冻结的参考图。
+- 前端：工具栏新增「框选安保人员」、面板新增「安保人员参考」列表、参数面板新增抽样参数、规则编辑器支持新类别与参考图校验、复核卡片新增抽样片段分支（片段区间、确认的安保人员、整段自述结论）。
+
+---
+
 ## 2026-11-26
 
 ### 处理时长从实际开始计算 + 阶段耗时

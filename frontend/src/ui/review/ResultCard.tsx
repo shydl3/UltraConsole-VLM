@@ -53,12 +53,16 @@ export const ResultCard = memo(function ResultCard({ result, runId, ruleName, ex
   const t = useT()
   const integrity = result.triggerKind === 'integrity.change' ? result.integrityEvidence : undefined
   const cue = result.triggerKind === 'cue.on' ? result.cueEvidence : undefined
+  const behavior = result.triggerKind === 'behavior.sample'
+  const window = result.window ?? { startSec: result.triggerSec, endSec: result.triggerSec }
   return <article id={`result-${result.resultId}`} className={[styles.card, active ? styles.cardActive : ''].filter(Boolean).join(' ')}>
     <div className={styles.cardHead}>
       <button type="button" className={styles.cardTitle} aria-expanded={expanded} onClick={() => onToggle(result.resultId)}>
-        {cue
-          ? `${cue.cueLabel ?? cue.triggerCueId ?? result.cueId ?? 'C'} · ${formatDuration(result.triggerSec, t)} · ${cue.poiLabel ?? result.poiId}`
-          : integrity ? `${integrity.label} · ${formatDuration(result.triggerSec, t)}` : `#${result.trackId} · ${formatDuration(result.triggerSec, t)} · ${result.poiId}`}
+        {behavior
+          ? `${t('review.behaviorSample', { index: (result.sampleIndex ?? 0) + 1 })} · ${formatDuration(window.startSec, t)}–${formatDuration(window.endSec, t)}`
+          : cue
+            ? `${cue.cueLabel ?? cue.triggerCueId ?? result.cueId ?? 'C'} · ${formatDuration(result.triggerSec, t)} · ${cue.poiLabel ?? result.poiId}`
+            : integrity ? `${integrity.label} · ${formatDuration(result.triggerSec, t)}` : `#${result.trackId} · ${formatDuration(result.triggerSec, t)} · ${result.poiId}`}
       </button>
       <span className={[styles.badge, styles[decisionTone(result)]].join(' ')}>{t(decisionKey(result))}</span>
     </div>
@@ -112,6 +116,13 @@ export const ResultCard = memo(function ResultCard({ result, runId, ruleName, ex
         </>}
       </div>}
       <ConditionList conditions={result.conditions} criteria={result.eventCriteria} onSeek={onSeek} />
+      {behavior && <div className={styles.section}>
+        <strong>{t('review.guards')}</strong>
+        {result.guards?.length
+          ? <ul>{result.guards.map((guard, index) => <li key={index}>{guard.trackId != null ? `#${guard.trackId} · ` : ''}{guard.description}</li>)}</ul>
+          : <span className={styles.muted}>{t('review.noGuards')}</span>}
+        {result.combinedModelDecision && <span className={styles.muted}> · {t('review.combinedDecision')}: {t(`vlm.${result.combinedModelDecision}`)}</span>}
+      </div>}
       <ModelExplanation videoDescription={result.videoDescription} reason={result.reason} />
       {result.modelDecision && result.modelDecision !== result.decision && <div className={styles.section}>
         {t('vlm.originalDecision')}: {t(`vlm.${result.modelDecision}`)}

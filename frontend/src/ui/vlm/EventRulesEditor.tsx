@@ -36,7 +36,7 @@ function Dialog({ title, children, close }: { title: string; children: ReactNode
   return <dialog ref={ref} onCancel={e => { e.preventDefault(); close() }} className={styles.dialog} aria-label={title}><h3>{title}</h3>{children}</dialog>
 }
 
-export const EventRulesEditor = forwardRef<RulesEditorHandle, { pois: RulePoi[]; cues: RulePoi[]; integrity: RulePoi[]; onStateChange: (state: RulesEditorState) => void }>(function EventRulesEditor({ pois, cues, integrity, onStateChange }, ref) {
+export const EventRulesEditor = forwardRef<RulesEditorHandle, { pois: RulePoi[]; cues: RulePoi[]; integrity: RulePoi[]; guardReferenceCount?: number; onStateChange: (state: RulesEditorState) => void }>(function EventRulesEditor({ pois, cues, integrity, guardReferenceCount = 0, onStateChange }, ref) {
   const t = useT()
   const [library, setLibrary] = useState<RuleLibrary | null>(null)
   const [rows, setRows] = useState<EventRule[]>([])
@@ -58,7 +58,7 @@ export const EventRulesEditor = forwardRef<RulesEditorHandle, { pois: RulePoi[];
   const saved = new Map(library?.rules.map(row => [row.id, row]))
   const dirty = rows.filter(row => ruleChanged(row, saved.get(row.id)))
   const enabled = rows.filter(row => row.enabled)
-  const ready = !!library && enabled.length > 0 && enabled.length <= 30 && enabled.every(row => !ruleError(row) && (row.id === PRESET_RULE_ID || (!bindingError(row, bindings[row.id] || [], pois, integrity, cueBindings[row.id] || [], cues) && (cueBindings[row.id] || []).every(id => cues.some(c => c.id === id)) && (integrityBindings[row.id] || []).every(id => integrity.some(z => z.id === id)))))
+  const ready = !!library && enabled.length > 0 && enabled.length <= 30 && enabled.every(row => !ruleError(row) && (row.id === PRESET_RULE_ID || (!bindingError(row, bindings[row.id] || [], pois, integrity, cueBindings[row.id] || [], cues, guardReferenceCount) && (cueBindings[row.id] || []).every(id => cues.some(c => c.id === id)) && (integrityBindings[row.id] || []).every(id => integrity.some(z => z.id === id)))))
 
   useEffect(() => {
     const controller = new AbortController()
@@ -162,16 +162,17 @@ export const EventRulesEditor = forwardRef<RulesEditorHandle, { pois: RulePoi[];
       const changed = ruleChanged(row, saved.get(row.id))
       const isPreset = row.id === PRESET_RULE_ID
       const forced = row.category === 'forced_passage'
+      const guard = row.category === 'guard_behavior'
       const { channels, orphanCues } = pairChannels(pois, cues)
       const bound = bindings[row.id] || []
       const boundCues = cueBindings[row.id] || []
       const selectedChannels = channels.filter(channel => bound.includes(channel.line.id)).length
-      const problem = ruleError(row) || (!isPreset && row.enabled ? bindingError(row, bound, pois, integrity, boundCues, cues) : '')
+      const problem = ruleError(row) || (!isPreset && row.enabled ? bindingError(row, bound, pois, integrity, boundCues, cues, guardReferenceCount) : '')
       return <tr key={row.id} data-rule-id={row.id}>
         <td><input type="checkbox" aria-label={`${t('eventRules.select')} ${row.name}`} disabled={busy} checked={selected.includes(row.id)} onChange={e => setSelected(previous => e.target.checked ? [...previous, row.id] : previous.filter(id => id !== row.id))} /></td>
         <td><input type="checkbox" role="switch" aria-label={`${t('eventRules.enabled')} ${row.name}`} disabled={busy || isPreset} checked={row.enabled} onChange={e => stage({ ...row, enabled: e.target.checked })} /></td>
         <td className={styles.definition}><strong>{row.name || t('eventRules.untitled')}{isPreset && <span className={styles.hint}> · {t('eventRules.preset')}</span>}</strong><p>{row.description}</p><span className={styles.hint}>{t(`eventRules.category.${row.category}`)} · {row.triggerKinds.map(k => t(`eventRules.${k}`)).join(' / ')} · −{row.preSeconds}s / +{row.postSeconds}s</span>{problem && <p className={styles.error}>{problem}</p>}</td>
-        <td>{isPreset ? <span className={styles.hint}>—</span> : forced ? <details><summary>{selectedChannels ? t('eventRules.pairSelected', { count: selectedChannels }) : t('eventRules.allPairs')}</summary>
+        <td>{isPreset ? <span className={styles.hint}>—</span> : guard ? <span className={styles.hint}>{t('eventRules.guardNoRegion')}</span> : forced ? <details><summary>{selectedChannels ? t('eventRules.pairSelected', { count: selectedChannels }) : t('eventRules.allPairs')}</summary>
           <button disabled={busy} onClick={() => { setBindings(previous => ({ ...previous, [row.id]: [] })); setCueBindings(previous => ({ ...previous, [row.id]: [] })) }}>{t('eventRules.allPairs')}</button>
           {!channels.length && <p className={styles.hint}>{t('eventRules.pairNone')}</p>}
           {channels.map(channel => <label className={styles.poi} key={channel.line.id}>
@@ -189,11 +190,11 @@ export const EventRulesEditor = forwardRef<RulesEditorHandle, { pois: RulePoi[];
           <button disabled={busy} onClick={() => setBindings(previous => ({ ...previous, [row.id]: [] }))}>{t('eventRules.allPoi')}</button>
           {Array.from(new Set([...pois.map(p => p.id), ...bound])).map(id => <label className={styles.poi} key={id}><input type="checkbox" disabled={busy} checked={bound.includes(id)} onChange={e => setBindings(previous => ({ ...previous, [row.id]: e.target.checked ? [...(previous[row.id] || []), id] : (previous[row.id] || []).filter(p => p !== id) }))} />{pois.find(p => p.id === id)?.label || id}{!pois.some(p => p.id === id) ? ` (${t('eventRules.missing')})` : ''}</label>)}
         </details>}</td>
-        <td>{isPreset ? <span className={styles.hint}>—</span> : forced ? <span className={styles.hint}>{t('eventRules.managedByPairs')}</span> : <details><summary>{boundCues.length ? t('eventRules.cueCount', { count: boundCues.length }) : t('eventRules.allCue')}</summary>
+        <td>{isPreset ? <span className={styles.hint}>—</span> : guard ? <span className={styles.hint}>{t('eventRules.guardManaged', { count: guardReferenceCount })}</span> : forced ? <span className={styles.hint}>{t('eventRules.managedByPairs')}</span> : <details><summary>{boundCues.length ? t('eventRules.cueCount', { count: boundCues.length }) : t('eventRules.allCue')}</summary>
           <button disabled={busy} onClick={() => setCueBindings(previous => ({ ...previous, [row.id]: [] }))}>{t('eventRules.allCue')}</button>
           {Array.from(new Set([...cues.map(c => c.id), ...boundCues])).map(id => <label className={styles.poi} key={id}><input type="checkbox" disabled={busy} checked={boundCues.includes(id)} onChange={e => setCueBindings(previous => ({ ...previous, [row.id]: e.target.checked ? [...(previous[row.id] || []), id] : (previous[row.id] || []).filter(c => c !== id) }))} />{cues.find(c => c.id === id)?.label || id}{!cues.some(c => c.id === id) ? ` (${t('eventRules.missing')})` : ''}</label>)}
         </details>}</td>
-        <td>{isPreset ? <span className={styles.hint}>{t('eventRules.presetAutoBind')}</span> : <details><summary>{integrityBindings[row.id]?.length ? t('eventRules.integrityCount', { count: integrityBindings[row.id].length }) : t('eventRules.allIntegrity')}</summary>
+        <td>{isPreset ? <span className={styles.hint}>{t('eventRules.presetAutoBind')}</span> : guard ? <span className={styles.hint}>—</span> : <details><summary>{integrityBindings[row.id]?.length ? t('eventRules.integrityCount', { count: integrityBindings[row.id].length }) : t('eventRules.allIntegrity')}</summary>
           <button disabled={busy} onClick={() => setIntegrityBindings(previous => ({ ...previous, [row.id]: [] }))}>{t('eventRules.allIntegrity')}</button>
           {Array.from(new Set([...integrity.map(z => z.id), ...(integrityBindings[row.id] || [])])).map(id => <label className={styles.poi} key={id}><input type="checkbox" disabled={busy} checked={(integrityBindings[row.id] || []).includes(id)} onChange={e => setIntegrityBindings(previous => ({ ...previous, [row.id]: e.target.checked ? [...(previous[row.id] || []), id] : (previous[row.id] || []).filter(z => z !== id) }))} />{integrity.find(z => z.id === id)?.label || id}{!integrity.some(z => z.id === id) ? ` (${t('eventRules.missing')})` : ''}</label>)}
         </details>}</td>

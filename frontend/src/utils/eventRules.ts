@@ -1,7 +1,7 @@
 import type { RuleCategory, VlmEventDefinition } from './vlm'
 
-export const ruleCategories = ['poi_event', 'forced_passage', 'integrity'] as const
-export const triggerKinds = ['line.cross', 'zone.enter', 'zone.leave', 'initial_inside', 'cue.on', 'integrity.change'] as const
+export const ruleCategories = ['poi_event', 'forced_passage', 'integrity', 'guard_behavior'] as const
+export const triggerKinds = ['line.cross', 'zone.enter', 'zone.leave', 'initial_inside', 'cue.on', 'integrity.change', 'behavior.sample'] as const
 export type EventRule = Required<VlmEventDefinition> & { name: string; version: number; createdAt?: number; updatedAt?: number }
 export type RuleLibrary = { revision: number; rules: EventRule[] }
 export type RuleSelection = { id: string; version: number; poiIds: string[]; cueIds: string[]; integrityIds: string[] }
@@ -10,7 +10,9 @@ export type RulePoi = { id: string; label: string; kind: string; pairIndex?: num
 export const newRuleId = () => `event_${crypto.randomUUID().replaceAll('-', '')}`
 
 export const categoryTriggers = (category: RuleCategory): string[] => category === 'forced_passage' ? ['cue.on']
-  : category === 'integrity' ? ['integrity.change'] : ['line.cross', 'zone.enter', 'zone.leave']
+  : category === 'integrity' ? ['integrity.change']
+    : category === 'guard_behavior' ? ['behavior.sample']
+      : ['line.cross', 'zone.enter', 'zone.leave']
 
 // System-managed preset: auto-bound to every drawn integrity zone by the backend;
 // the editor shows it locked and never treats the synthesized row as dirty.
@@ -19,7 +21,7 @@ export function presetRule(): EventRule {
   return { id: PRESET_RULE_ID, name: '完整性检测（预设）', description: '完整性检测区是否出现持续性画面改变（围墙、门体等静态设施被改动）', enabled: true, category: 'integrity', poiIds: [], cueIds: [], integrityIds: [], triggerKinds: ['integrity.change'], cueDedupeSec: 3, preSeconds: 4, postSeconds: 6, criteria: [], uncertainWhen: [], version: 0 }
 }
 export function newRule(description = '', category: RuleCategory = 'poi_event'): EventRule {
-  return { id: newRuleId(), name: description.slice(0, 160), description, enabled: true, category, poiIds: [], cueIds: [], integrityIds: [], triggerKinds: categoryTriggers(category), cueDedupeSec: 3, preSeconds: category === 'forced_passage' ? 8 : 4, postSeconds: 6, criteria: [], uncertainWhen: [], version: 0 }
+  return { id: newRuleId(), name: description.slice(0, 160), description, enabled: true, category, poiIds: [], cueIds: [], integrityIds: [], triggerKinds: categoryTriggers(category), cueDedupeSec: 3, preSeconds: category === 'forced_passage' ? 8 : category === 'guard_behavior' ? 0 : 4, postSeconds: category === 'guard_behavior' ? 5 : 6, criteria: [], uncertainWhen: [], version: 0 }
 }
 export function rulePayload(rule: EventRule) {
   return { id: rule.id, name: rule.name.trim(), description: rule.description.trim(), enabled: rule.enabled, category: rule.category, poiIds: [], cueIds: [], integrityIds: [], triggerKinds: rule.triggerKinds, cueDedupeSec: rule.cueDedupeSec, preSeconds: rule.preSeconds, postSeconds: rule.postSeconds, criteria: rule.criteria, uncertainWhen: rule.uncertainWhen }
@@ -32,7 +34,9 @@ export function ruleError(rule: EventRule): string {
   if (!rule.triggerKinds.length || rule.triggerKinds.some(t => !triggerKinds.includes(t as typeof triggerKinds[number]))) return '请选择有效的触发类型 / Select valid triggers'
   if (rule.category === 'forced_passage' && (rule.triggerKinds.length !== 1 || rule.triggerKinds[0] !== 'cue.on')) return '强行通过规则由信号区触发 / Forced-passage rules are triggered by cue.on'
   if (rule.category === 'integrity' && !rule.triggerKinds.includes('integrity.change')) return '完整性规则由完整性变化触发 / Integrity rules use integrity.change'
+  if (rule.category === 'guard_behavior' && (rule.triggerKinds.length !== 1 || rule.triggerKinds[0] !== 'behavior.sample')) return '安保行为规则由抽样片段触发 / Guard-behavior rules are triggered by behavior.sample'
   if (rule.category !== 'forced_passage' && rule.triggerKinds.includes('cue.on')) return '仅强行通过规则可使用 cue.on / cue.on is reserved for forced-passage rules'
+  if (rule.category !== 'guard_behavior' && rule.triggerKinds.includes('behavior.sample')) return '仅安保行为规则可使用 behavior.sample / behavior.sample is reserved for guard-behavior rules'
   if (![rule.preSeconds, rule.postSeconds].every(n => Number.isFinite(n) && n >= 0 && n <= 60) || rule.preSeconds + rule.postSeconds <= 0) return '前后窗口各为 0–60 秒，合计必须大于 0 / Invalid time window'
   if ([rule.criteria, rule.uncertainWhen].some(list => list.length > 10 || list.some(s => !s.trim() || s.length > 500))) return '高级条件最多 10 条，每条 1–500 字 / Invalid conditions'
   return ''
@@ -41,8 +45,12 @@ export function ruleError(rule: EventRule): string {
 const indexList = (values: (number | undefined)[]) => values.filter((value): value is number => typeof value === 'number')
 
 /** Category-aware binding validation. Forced-passage needs paired line+cue channels. */
-export function bindingError(rule: EventRule, ids: string[], pois: RulePoi[], integrity: RulePoi[] = [], cueIds: string[] = [], cues: RulePoi[] = []) {
+export function bindingError(rule: EventRule, ids: string[], pois: RulePoi[], integrity: RulePoi[] = [], cueIds: string[] = [], cues: RulePoi[] = [], guardReferenceCount = 0) {
   const category = rule.category ?? 'poi_event'
+  if (category === 'guard_behavior') {
+    // Sampled clips bind no region at all; the drawn guard exemplar is the only input.
+    return guardReferenceCount > 0 ? '' : '安保行为规则需要至少一张安保人员参考图 / Guard-behavior rules need a guard reference'
+  }
   if (!pois.length && integrity.length && category !== 'integrity') {
     return '当前仅绘制了完整性区，只能启用完整性规则 / Only integrity rules are available'
   }
@@ -112,6 +120,10 @@ export function parseRuleImport(text: string): EventRule[] {
       rule.category = item.category as RuleCategory
       if (item.triggerKinds === undefined) rule.triggerKinds = categoryTriggers(rule.category)
       if (rule.category === 'forced_passage' && item.preSeconds === undefined) rule.preSeconds = 8
+      if (rule.category === 'guard_behavior') {
+        if (item.preSeconds === undefined) rule.preSeconds = 0
+        if (item.postSeconds === undefined) rule.postSeconds = 5
+      }
     }
     if (item.cueDedupeSec !== undefined) {
       if (typeof item.cueDedupeSec !== 'number' || item.cueDedupeSec < 0 || item.cueDedupeSec > 60) throw new Error('Invalid cueDedupeSec')

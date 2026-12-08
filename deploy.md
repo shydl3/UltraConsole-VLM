@@ -241,7 +241,9 @@ conda 尚未初始化到当前终端。执行 `source ~/.bashrc`，或关闭终�
 | `VLM_MODEL_PATH` | `models/Qwen3-VL-2B-Instruct` | Qwen3-VL 模型目录 |
 | `VLM_PYTHON` | 当前 Python | VLM 推理解释器（独立环境时覆盖） |
 | `VLM_DATA_ROOT` | `Rules/data/vlm` | 分析数据根目录 |
-| `VLM_BROWSE_ROOT` | 用户主目录 `~` | 「从服务器选择视频」的文件浏览根目录，浏览与导入均被限制在该目录内；同盘导入使用硬链接，不复制、不上传 |
+| `VLM_BROWSE_ROOT` | 用户主目录 `~` + 已挂载外部硬盘 | 「从服务器选择视频」的文件浏览根目录，可写多个（冒号分隔）；默认追加 `/mnt`、`/media`、`/run/media` 下已挂载的块设备，浏览与导入均被限制在这些目录内；同盘导入使用硬链接，不复制、不上传 |
+| `VLM_BROWSE_MOUNTS` | `1` | `0` = 不自动发现已挂载的外部硬盘，只使用 `VLM_BROWSE_ROOT` |
+| `VLM_FOLDER_IMPORT_LIMIT` | `2000` | 批量导入一次最多处理的视频文件数（0 = 不限）；超限截断并在界面提示 |
 | `ULTRA_API_TOKEN` | *(空)* | HTTP 鉴权令牌（设置后接口需要携带令牌） |
 | `ULTRA_DEVICE` | *(自动)* | 强制指定 `cpu` / `cuda` |
 | `ULTRA_AUTOSTART` | `true` | 启动时自动选设备并加载模型 |

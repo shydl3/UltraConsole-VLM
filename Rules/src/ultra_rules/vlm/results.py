@@ -4,7 +4,7 @@ import json
 
 from pydantic import ValidationError
 
-from .contracts import ConditionCheck, Evidence, ModelAnswer
+from .contracts import ConditionCheck, Evidence, GuardObservation, ModelAnswer
 
 POSTPROCESS_VERSION = "model-decision-v5"
 
@@ -43,7 +43,7 @@ def parse_answer(text: str, start: float, end: float, criteria_count: int, *, tr
         raise ValueError("Model answer must be a JSON object")
     # Validate the decision independently of optional legacy evidence/conditions.
     answer = ModelAnswer.model_validate({key: data[key] for key in ("decision", "confidence", "reason", "videoDescription") if key in data})
-    auxiliary_issue = bool(set(data) - {"decision", "confidence", "reason", "videoDescription", "evidence", "conditions"})
+    auxiliary_issue = bool(set(data) - {"decision", "confidence", "reason", "videoDescription", "evidence", "conditions", "guards"})
     if "evidence" in data:
         raw_evidence = data["evidence"]
         if not isinstance(raw_evidence, list):
@@ -55,6 +55,17 @@ def parse_answer(text: str, start: float, end: float, criteria_count: int, *, tr
                 except ValidationError:
                     auxiliary_issue = True
             auxiliary_issue |= len(raw_evidence) > 8
+    if "guards" in data:
+        raw_guards = data["guards"]
+        if not isinstance(raw_guards, list):
+            auxiliary_issue = True
+        else:
+            for item in raw_guards[:5]:
+                try:
+                    answer.guards.append(GuardObservation.model_validate(item))
+                except ValidationError:
+                    auxiliary_issue = True
+            auxiliary_issue |= len(raw_guards) > 5
     # conditions drive the final decision by conjunction; only a complete, well-formed
     # set is kept. Anything else falls back to the model's own decision downstream and
     # is reported specifically as conditions_unavailable (not a generic auxiliary issue).

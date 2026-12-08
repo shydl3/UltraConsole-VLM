@@ -445,13 +445,15 @@ def test_import_folder_batches_videos_and_reports_failures(client, tmp_path, mon
     (media / "notes.txt").write_text("x")
     (media / "broken.mp4").write_bytes(b"not a video")
     (media / "sub").mkdir()
-    make_clip(media / "sub" / "c.mp4")
+    # Distinct content: identical bytes are registered once and reused by reference.
+    make_clip(media / "sub" / "c.mp4", 120)
     monkeypatch.setattr(api, "BROWSE_ROOT", media.resolve())
 
     response = client.post("/api/vlm/videos/import-folder", json={"path": str(media)})
     assert response.status_code == 200, response.text
     body = response.json()
-    assert sorted(video["fileName"] for video in body["videos"]) == ["a.mp4", "b.mp4"]
+    # Subfolders are part of the batch; names are relative to the chosen folder.
+    assert sorted(video["relativePath"] for video in body["videos"]) == ["a.mp4", "b.mp4", "sub/c.mp4"]
     assert [error["name"] for error in body["errors"]] == ["broken.mp4"]
     assert body["truncated"] is False
     assert TestClient(main.app).post("/api/vlm/videos/import-folder", json={"path": str(media)}).status_code == 401
@@ -463,7 +465,7 @@ def test_import_folder_batches_videos_and_reports_failures(client, tmp_path, mon
     for video in body["videos"]:
         folder = api.DATA_ROOT / "uploads" / video["videoId"]
         stored = next(folder.glob("source.*"))
-        assert stored.stat().st_ino == (media / video["fileName"]).stat().st_ino
+        assert stored.stat().st_ino == (media / video["relativePath"]).stat().st_ino
 
     # The folder endpoint is confined to the browse root and refuses non-folders.
     outside = tmp_path / "outside"
@@ -471,6 +473,108 @@ def test_import_folder_batches_videos_and_reports_failures(client, tmp_path, mon
     make_clip(outside / "outside.mp4")
     assert client.post("/api/vlm/videos/import-folder", json={"path": str(outside)}).status_code == 400
     assert client.post("/api/vlm/videos/import-folder", json={"path": str(media / "a.mp4")}).status_code == 400
+
+
+def test_import_folder_walks_nested_trees_without_leaving_them(client, tmp_path, monkeypatch):
+    media = tmp_path / "media"
+    (media / "day1" / "cam-a").mkdir(parents=True)
+    (media / "day2" / "deep" / "deeper").mkdir(parents=True)
+    make_clip(media / "day1" / "cam-a" / "a.mp4")
+    make_clip(media / "day2" / "deep" / "deeper" / "a.mp4", 40)  # same name, other content
+    (media / ".hidden").mkdir()
+    make_clip(media / ".hidden" / "skip.mp4")
+    (media / "day1" / "loop").symlink_to(media)  # cycle back to the selected folder
+    (media / "day2" / "escape").symlink_to(tmp_path)  # leaves the selected folder
+    make_clip(tmp_path / "outside.mp4")
+    monkeypatch.setattr(api, "BROWSE_ROOT", media.resolve())
+
+    # Opening a folder must not traverse its subtree; only importing does.
+    assert client.get("/api/vlm/folder-scan", params={"path": str(media)}).status_code == 404
+    listing = client.get("/api/vlm/browse", params={"path": str(media)}).json()
+    assert [item["name"] for item in listing["dirs"]] == ["day1", "day2"]
+    assert listing["files"] == []
+
+    body = client.post("/api/vlm/videos/import-folder", json={"path": str(media)}).json()
+    assert [video["relativePath"] for video in body["videos"]] == ["day1/cam-a/a.mp4", "day2/deep/deeper/a.mp4"]
+    assert body["errors"] == [] and body["truncated"] is False
+    # Two recordings that share a file name stay two separate tasks.
+    assert len({video["videoId"] for video in body["videos"]}) == 2
+
+
+def test_import_folder_reports_truncation_at_the_configured_limit(client, tmp_path, monkeypatch):
+    media = tmp_path / "media"
+    (media / "sub").mkdir(parents=True)
+    make_clip(media / "a.mp4")
+    make_clip(media / "b.mp4", 60)
+    make_clip(media / "sub" / "c.mp4", 90)
+    monkeypatch.setattr(api, "BROWSE_ROOT", media.resolve())
+    monkeypatch.setattr(api, "FOLDER_IMPORT_LIMIT", 2)
+
+    body = client.post("/api/vlm/videos/import-folder", json={"path": str(media)}).json()
+    assert [video["relativePath"] for video in body["videos"]] == ["a.mp4", "b.mp4"]
+    assert body["truncated"] is True
+
+
+def test_browse_lists_several_roots_and_stays_inside_them(client, tmp_path, monkeypatch):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    (first / "sub").mkdir(parents=True)
+    second.mkdir()
+    make_clip(first / "a.mp4")
+    make_clip(second / "b.mp4", 60)
+    make_clip(tmp_path / "outside.mp4", 90)
+    monkeypatch.setattr(api, "BROWSE_ROOT", f"{first}{os.pathsep}{second}")
+
+    # Several roots start at a virtual list of roots instead of guessing one.
+    roots = client.get("/api/vlm/browse").json()
+    assert roots["path"] == "" and roots["parent"] is None and roots["files"] == []
+    assert [item["path"] for item in roots["dirs"]] == [str(first.resolve()), str(second.resolve())]
+
+    listing = client.get("/api/vlm/browse", params={"path": str(second)}).json()
+    assert listing["root"] == str(second.resolve())
+    # At a root the parent is the root list, so "up" still works.
+    assert listing["parent"] == ""
+    assert [item["name"] for item in listing["files"]] == ["b.mp4"]
+    nested = client.get("/api/vlm/browse", params={"path": str(first / "sub")}).json()
+    assert nested["parent"] == str(first.resolve())
+    # Anything outside every configured root stays unreachable.
+    assert client.get("/api/vlm/browse", params={"path": str(tmp_path)}).status_code == 400
+    body = client.post("/api/vlm/videos/import", json={"path": str(second / "b.mp4")}).json()
+    assert body["fileName"] == "b.mp4"
+
+
+def test_external_mounts_are_offered_without_exposing_system_mounts(client, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    mount_base = tmp_path / "mnt"
+    usb = mount_base / "usb"
+    home.mkdir()
+    usb.mkdir(parents=True)
+    (mount_base / "tmp").mkdir()
+    (mount_base / "nfs").mkdir()
+    make_clip(usb / "cam.mp4")
+    mounts = tmp_path / "mounts"
+    mounts.write_text("\n".join([
+        f"/dev/sdb1 {usb} ext4 rw,relatime 0 0",
+        "/dev/sda1 / ext4 rw,relatime 0 0",
+        f"tmpfs {mount_base / 'tmp'} tmpfs rw 0 0",
+        f"server:/export {mount_base / 'nfs'} nfs4 rw 0 0",
+    ]) + "\n")
+    monkeypatch.setattr(api, "BROWSE_ROOT", home)
+    monkeypatch.setattr(api, "MOUNTS_FILE", mounts)
+    monkeypatch.setattr(api, "EXTERNAL_MOUNT_DIRS", (str(mount_base),))
+    monkeypatch.setattr(api, "BROWSE_MOUNTS", True)
+
+    # Only real block devices mounted under the conventional directories are added.
+    roots = client.get("/api/vlm/browse").json()
+    assert [item["path"] for item in roots["dirs"]] == [str(home.resolve()), str(usb.resolve())]
+    listing = client.get("/api/vlm/browse", params={"path": str(usb)}).json()
+    assert [item["name"] for item in listing["files"]] == ["cam.mp4"]
+    body = client.post("/api/vlm/videos/import-folder", json={"path": str(usb)}).json()
+    assert [video["relativePath"] for video in body["videos"]] == ["cam.mp4"]
+    # Pseudo filesystems, network shares and the system disk are never offered.
+    assert client.get("/api/vlm/browse", params={"path": str(mount_base / "tmp")}).status_code == 400
+    assert client.get("/api/vlm/browse", params={"path": str(mount_base / "nfs")}).status_code == 400
+    assert client.get("/api/vlm/browse", params={"path": "/"}).status_code == 400
 
 
 def test_artifact_endpoint_renders_missing_preview_on_demand(client, tmp_path):
@@ -546,3 +650,32 @@ def test_status_keeps_legacy_duration_for_old_runs(tmp_path):
     assert result["durationSec"] == 60
     assert "queuedDurationSec" not in result
     assert "computeDurationSec" not in result
+
+
+def test_guard_reference_crop_list_image_and_delete(client, tmp_path):
+    vid = upload(client, tmp_path)
+    response = client.post("/api/vlm/guard-references", json={
+        "videoId": vid, "timeSec": 0.2, "label": "门岗",
+        "points": [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]})
+    assert response.status_code == 200, response.text
+    record = response.json()
+    assert record["label"] == "门岗" and record["width"] > 8 and record["height"] > 8
+    stored = api.DATA_ROOT / "guard-refs" / record["fileName"]
+    assert stored.read_bytes()[:2] == b"\xff\xd8"
+    assert record["imageUrl"] == f"/api/vlm/guard-references/{record['id']}/image"
+
+    assert [item["id"] for item in client.get("/api/vlm/guard-references").json()] == [record["id"]]
+    image = client.get(record["imageUrl"])
+    assert image.status_code == 200 and image.headers["content-type"] == "image/jpeg"
+    # An unusable outline and an unknown video are rejected instead of stored.
+    assert client.post("/api/vlm/guard-references", json={
+        "videoId": vid, "points": [[0.1, 0.1], [0.11, 0.1], [0.11, 0.11]]}).status_code == 422
+    assert client.post("/api/vlm/guard-references", json={
+        "videoId": "missing", "points": [[0.2, 0.2], [0.6, 0.2], [0.6, 0.6]]}).status_code == 404
+    assert client.get("/api/vlm/guard-references/..%2foutside/image").status_code in (400, 404)
+    assert TestClient(main.app).post("/api/vlm/guard-references", json={
+        "videoId": vid, "points": [[0.2, 0.2], [0.6, 0.2], [0.6, 0.6]]}).status_code == 401
+
+    assert client.delete(f"/api/vlm/guard-references/{record['id']}").json() == {"ok": True, "removed": True}
+    assert client.get("/api/vlm/guard-references").json() == []
+    assert client.get(record["imageUrl"]).status_code == 404

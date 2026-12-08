@@ -3,7 +3,8 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from .contracts import RunRequest
+from .behavior import behavior_rules, read_plan
+from .contracts import ConditionCheck, ModelAnswer, RunRequest
 from .decision import (
     RETREAT_SECONDS,
     build_target_index,
@@ -17,9 +18,9 @@ from .decision import (
     select_cue_target,
     tracked_through,
 )
-from .prompting import PROMPT_VERSION, integrity_prompt, prompt
+from .prompting import PROMPT_VERSION, guard_prompt, integrity_prompt, prompt
 from .results import aggregate_result, apply_answer, complete_json_answer, decision_from_conditions, parse_answer
-from .sampling import build_sample, windows
+from .sampling import build_behavior_sample, build_sample, windows
 from .segmenting import read_manifest
 from .storage import VERSION, append_json, digest, iter_jsonl, progress, read_json, write_json
 
@@ -61,16 +62,22 @@ class Qwen:
                         "loadSeconds": time.perf_counter() - started, "promptVersion": PROMPT_VERSION,
                         "generationOptions": GENERATION_OPTIONS, "stopOnCompleteJson": True}
 
-    def infer(self, frames, metadata, question, max_tokens):
+    def infer(self, frames, metadata, question, max_tokens, images=None):
         from transformers import StoppingCriteriaList
 
         torch = self.torch
         torch.cuda.reset_peak_memory_stats()
         started = time.perf_counter()
-        messages = [{"role": "user", "content": [{"type": "video", "video": "sampled-video"}, {"type": "text", "text": question}]}]
+        # Guard-behavior clips carry the manually drawn guard exemplar as an extra
+        # image so the un-finetuned model can tell guards from other people.
+        content = [{"type": "video", "video": "sampled-video"}]
+        content.extend({"type": "image", "image": "guard-reference"} for _ in images or [])
+        content.append({"type": "text", "text": question})
+        messages = [{"role": "user", "content": content}]
         text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = self.processor(text=[text], videos=[frames], video_metadata=[metadata],
-                                do_sample_frames=False, do_resize=False, return_tensors="pt").to("cuda")
+                                do_sample_frames=False, do_resize=False, return_tensors="pt",
+                                **({"images": list(images)} if images else {})).to("cuda")
         stopping = StoppingCriteriaList([JsonAnswerStop(self.processor.tokenizer, inputs.input_ids.shape[1])])
         with torch.inference_mode():
             generated = self.model.generate(**inputs, max_new_tokens=max_tokens,
@@ -245,6 +252,143 @@ def _process_candidate(run_dir, config, request, candidate, events, state, group
         state["done"] += 1
         progress(run_dir, completedRequests=state["done"], failedRequests=state["failed"],
                  decisions=state["counts"], currentSegment=state.get("currentSegment", 0))
+
+
+def _guard_images(request: RunRequest):
+    """Manually drawn guard exemplars as RGB images; unreadable files drop out."""
+    from PIL import Image
+
+    images = []
+    for reference in request.guardReferences:
+        path = Path(reference.imagePath)
+        if path.is_file():
+            images.append(Image.open(path).convert("RGB"))
+    return images
+
+
+def _behavior_row(run_dir, request, rule, result_id, window):
+    return {"schemaVersion": "1", "runId": run_dir.name, "videoId": request.videoId,
+            "resultId": result_id, "triggerKind": "behavior.sample", "triggerSec": window["startSec"],
+            "sampleIndex": window["index"], "trackId": None, "trackSegmentId": None, "poiId": None,
+            "direction": None, "identityAmbiguous": False, "eventDefinitionId": rule.id,
+            "description": rule.description, "eventCriteria": rule.criteria or [rule.description],
+            "confidenceType": "model_self_reported_uncalibrated", "modelDecisionConfidence": None,
+            "inferenceStatus": "succeeded", "decision": "uncertain", "segments": []}
+
+
+def _split_conditions(answer, rules):
+    """Per-rule condition subsets re-indexed from 0; empty when the set is unusable."""
+    if not answer.conditions:
+        return {rule.id: [] for rule in rules}
+    subsets, offset = {}, 0
+    for rule in rules:
+        count = len(rule.criteria or [rule.description])
+        picked = [ConditionCheck(index=condition.index - offset, value=condition.value,
+                                 evidenceTimeSec=condition.evidenceTimeSec)
+                  for condition in answer.conditions if offset <= condition.index < offset + count]
+        subsets[rule.id] = picked if len(picked) == count else []
+        offset += count
+    return subsets
+
+
+def _process_behavior_sample(run_dir, config, request, window, rules, state, images):
+    """One sampled clip: a single inference describes guards and judges every rule."""
+    sample_id = f"behavior-{window['index']:04d}"
+    start, end = window["startSec"], window["endSec"]
+    outputs = {}
+    for rule in rules:
+        result_id = f"{sample_id}-{rule.id}"
+        if result_id not in state["completed"]:
+            outputs[rule.id] = _behavior_row(run_dir, request, rule, result_id, window)
+    if not outputs:
+        return
+    try:
+        frames, metadata, manifest = build_behavior_sample(run_dir, config, request, start, end, sample_id)
+        part = {"window": manifest["window"], "quality": dict(manifest["quality"]),
+                "sampleManifest": f"samples/{sample_id}.json", "previewPath": f"previews/{sample_id}.jpg"}
+        answer = None
+        if request.dryRun:
+            part.update(decision="uncertain", reason="仅抽帧预览，未调用模型", modelDecisionConfidence=None,
+                        downgradeReasons=[])
+        else:
+            if state["model"] is None:
+                state["model"] = Qwen(config["modelPath"])
+                write_json(run_dir / "runtime.json", state["model"].runtime)
+            model = state["model"]
+            criteria_total = sum(len(rule.criteria or [rule.description]) for rule in rules)
+            question = guard_prompt(manifest, rules, reference_count=len(images))
+            raw_dir = run_dir / "raw"
+            raw_dir.mkdir(exist_ok=True)
+            part["requestFingerprint"] = digest({"version": VERSION, "prompt": question, "manifest": manifest,
+                                                 "model": config["modelPath"], "maxTokens": request.maxNewTokens,
+                                                 "runtime": model.runtime, "video": config["video"]["sha256"]})
+            (raw_dir / f"{sample_id}.prompt.txt").write_text(question, encoding="utf-8")
+            last_error, attempts = None, []
+            for attempt in range(2):
+                (raw_dir / f"{sample_id}-{attempt}.prompt.txt").write_text(question, encoding="utf-8")
+                raw, stats = model.infer(frames, metadata, question, request.maxNewTokens, images=images)
+                raw_path = f"raw/{sample_id}-{attempt}.txt"
+                (run_dir / raw_path).write_text(raw, encoding="utf-8")
+                attempts.append({"rawOutputPath": raw_path, **stats})
+                try:
+                    if stats["generationTruncated"] and not complete_json_answer(raw):
+                        raise ValueError("generation_truncated_or_timeout")
+                    parsed = parse_answer(raw, start, end, criteria_total, trigger=None, check_timestamps=False)
+                    if not parsed.videoDescription or not parsed.videoDescription.strip():
+                        raise ValueError("missing_video_description")
+                    answer = parsed
+                    last_error = None
+                    break
+                except (ValueError, TypeError) as exc:
+                    last_error = exc
+                    attempts[-1]["parseError"] = str(exc)
+                    question = guard_prompt(manifest, rules, reference_count=len(images), retry=True)
+            part["attempts"] = attempts
+            if last_error:
+                write_json(run_dir / "samples" / f"{sample_id}-failure.json",
+                           {"attempts": attempts, "error": str(last_error)})
+                raise ValueError(f"invalid_output: {last_error}")
+            part["rawOutputPath"] = attempts[-1]["rawOutputPath"]
+            part["guards"] = [guard.model_dump() for guard in answer.guards]
+            part["combinedModelDecision"] = answer.decision
+        subsets = _split_conditions(answer, rules) if answer is not None else {}
+        for rule in rules:
+            output = outputs.get(rule.id)
+            if output is None:
+                continue
+            rule_part = dict(part)
+            if answer is not None:
+                sub = ModelAnswer(decision="uncertain",
+                                  confidence=answer.confidence if len(rules) == 1 else None,
+                                  reason=answer.reason, videoDescription=answer.videoDescription,
+                                  conditions=subsets.get(rule.id, []))
+                apply_answer(rule_part, sub, sample_times=manifest["sampleTimesSeconds"],
+                             source_indices=manifest["sourceFrameIndices"], trigger=None)
+                # One inference covers every rule, so the model states no per-rule verdict.
+                rule_part["modelDecision"] = rule_part["decision"]
+            output["segments"] = [rule_part]
+            aggregate_result(output)
+            for key in ("guards", "combinedModelDecision", "rawOutputPath", "attempts", "requestFingerprint"):
+                if key in rule_part:
+                    output[key] = rule_part[key]
+            if request.dryRun:
+                output["inferenceStatus"] = "dry_run"
+            state["counts"][output["decision"]] += 1
+        del frames
+    except Exception as exc:
+        state["failed"] += len(outputs)
+        for output in outputs.values():
+            output.update(inferenceStatus="failed", decision="uncertain", error=f"{type(exc).__name__}: {exc}",
+                          reason="推理或证据处理失败，不代表事件未发生。")
+            append_json(run_dir / "errors.jsonl", {"resultId": output["resultId"], "error": output["error"]})
+        if state["model"]:
+            state["model"].torch.cuda.empty_cache()
+    for output in outputs.values():
+        append_json(run_dir / "results.jsonl", output)
+        state["completed"].add(output["resultId"])
+        state["done"] += 1
+    progress(run_dir, completedRequests=state["done"], failedRequests=state["failed"],
+             decisions=state["counts"], currentSegment=state.get("currentSegment", 0))
 
 
 def _integrity_pairs(run_dir, request, events):
@@ -539,13 +683,18 @@ def understand(run_dir: Path):
     integrity_pairs = _integrity_pairs(run_dir, request, events)
     timelines = load_cue_timelines(run_dir) if any(event.cueIds for event in events.values()) else {}
     cue_pairs = _cue_pairs(request, events, timelines)
-    total = sum(len(c["eventDefinitionIds"]) for c in entry_candidates) + len(integrity_pairs) + len(cue_pairs)
+    guard_rules = behavior_rules(request)
+    windows = read_plan(run_dir).get("windows", []) if guard_rules else []
+    # Sampled clips produce one record per enabled rule, so progress counts rows.
+    total = sum(len(c["eventDefinitionIds"]) for c in entry_candidates) + len(integrity_pairs) + len(cue_pairs) \
+        + len(windows) * len(guard_rules)
     # Logical time-range segments give progress granularity and crash recovery;
     # analysis stays in global time so results.jsonl needs no offset merge.
     segments = read_manifest(run_dir).get("segments") or [{"index": 0, "startSec": 0.0, "endSec": float("inf")}]
     completed = {row["resultId"] for row in iter_jsonl(run_dir / "results.jsonl") if "resultId" in row}
     progress(run_dir, stage="understanding", totalRequests=total, completedRequests=len(completed),
-             failedRequests=0, segmentCount=len(segments))
+             failedRequests=0, segmentCount=len(segments), behaviorSamples=len(windows),
+             behaviorRules=len(guard_rules))
     if not total:
         write_json(run_dir / "summary.json", {"resultCount": 0, "failedRequests": 0, "reason": "no_candidates", "dryRun": request.dryRun})
         return
@@ -562,6 +711,12 @@ def understand(run_dir: Path):
     for event, line, zone, cue, episode_index, interval, raw_count in cue_pairs:
         _process_cue_candidate(run_dir, config, request, event, line, zone, cue, episode_index, interval,
                                raw_count, candidates, grouped, state, target_index=target_index)
+    # Sampled guard-behavior clips: one inference per clip, one record per rule.
+    if windows:
+        images = _guard_images(request)
+        for done, window in enumerate(windows, start=1):
+            _process_behavior_sample(run_dir, config, request, window, guard_rules, state, images)
+            progress(run_dir, behaviorSamples=len(windows), behaviorCompleted=done)
     for segment in segments:
         bucket = [c for c in entry_candidates if segment["startSec"] <= c["triggerSec"] < segment["endSec"]]
         if not bucket:

@@ -79,4 +79,18 @@ describe('rule categories and signal-channel pairing', () => {
     const row = { ...newRule('计数'), triggerKinds: ['cue.on' as const] }
     expect(ruleError(row)).not.toBe('')
   })
+
+  it('needs a drawn guard reference and keeps behavior.sample out of other rules', () => {
+    const guard = newRule('安保人员是否在睡觉', 'guard_behavior')
+    expect(guard.triggerKinds).toEqual(['behavior.sample'])
+    expect(guard.preSeconds).toBe(0)
+    // Sampled clips bind no region: only the drawn exemplar decides readiness.
+    expect(bindingError(guard, [], [], [], [], [], 0)).not.toBe('')
+    expect(bindingError(guard, [], [], [], [], [], 1)).toBe('')
+    expect(ruleError({ ...guard, triggerKinds: ['line.cross'] })).not.toBe('')
+    expect(ruleError({ ...newRule('计数'), triggerKinds: ['behavior.sample'] })).not.toBe('')
+    const imported = parseRuleImport(JSON.stringify({ rules: [rulePayload(guard)] }))
+    expect(imported[0].category).toBe('guard_behavior')
+    expect(imported[0].triggerKinds).toEqual(['behavior.sample'])
+  })
 })

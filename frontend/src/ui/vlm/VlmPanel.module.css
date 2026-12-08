@@ -26,3 +26,7 @@
 .fileRow { display: flex; align-items: center; gap: 10px; font-size: 12px; }
 .fileName { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fileRow button { padding: 3px 8px; font-size: 11px; }
+.guardList { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 160px; overflow: auto; }
+.guardRow { display: flex; align-items: center; gap: 10px; font-size: 12px; }
+.guardThumb { width: 56px; height: 56px; object-fit: cover; border: 1px solid var(--line-0); border-radius: 6px; }
+.guardRow button { padding: 3px 8px; font-size: 11px; }

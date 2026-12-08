@@ -131,7 +131,7 @@ export type ServerBrowseListing = {
 }
 
 /** A video that already lives on the server; playback and analysis use videoId, no upload. */
-export type ServerVideo = { videoId: string; name: string; size: number }
+export type ServerVideo = { videoId: string; name: string; size: number; relativePath?: string }
 
 export function apiVlmBrowse(path: string, signal?: AbortSignal) {
   return apiVlm<ServerBrowseListing>(`/browse?path=${encodeURIComponent(path)}`, { signal })
@@ -153,11 +153,11 @@ export type FolderImport = {
   truncated: boolean
 }
 
-/** Import every video directly inside one server-side folder (batch recordings). */
+/** Import every video under one server-side folder, subfolders included (batch recordings). */
 export async function apiVlmImportFolder(path: string): Promise<FolderImport> {
   const result = await apiVlm<{
     folder: string
-    videos: { videoId: string; fileName: string; sizeBytes: number; reused: boolean }[]
+    videos: { videoId: string; fileName: string; relativePath: string; sizeBytes: number; reused: boolean }[]
     errors: { name: string; error: string }[]
     truncated: boolean
   }>('/videos/import-folder', {
@@ -169,8 +169,34 @@ export async function apiVlmImportFolder(path: string): Promise<FolderImport> {
     folder: result.folder,
     errors: result.errors,
     truncated: result.truncated,
-    videos: result.videos.map(video => ({ videoId: video.videoId, name: video.fileName, size: video.sizeBytes })),
+    videos: result.videos.map(video => ({
+      videoId: video.videoId, name: video.fileName, size: video.sizeBytes, relativePath: video.relativePath,
+    })),
   }
+}
+
+/** A manually drawn guard exemplar stored on the server (see POST /api/vlm/guard-references). */
+export type ServerGuardReference = {
+  id: string; label: string; videoId: string; timeSec: number; points: number[][]
+  fileName: string; width: number; height: number; createdAt: number; imageUrl: string
+}
+
+export function apiVlmCreateGuardReference(body: { videoId: string; timeSec: number; points: number[][]; label?: string }) {
+  return apiVlm<ServerGuardReference>('/guard-references', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+}
+
+export function apiVlmListGuardReferences() {
+  return apiVlm<ServerGuardReference[]>('/guard-references')
+}
+
+export function apiVlmDeleteGuardReference(id: string) {
+  return apiVlm<{ ok: boolean; removed: boolean }>(`/guard-references/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export function apiVlmGuardReferenceImage(id: string) {
+  return apiVlmMedia(`/guard-references/${encodeURIComponent(id)}/image`)
 }
 
 /** First frame of an imported video; used while a browser-playable preview does not exist yet. */

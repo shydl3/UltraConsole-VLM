@@ -4,7 +4,9 @@
       "id": "forced_passage_unopposed",
       "description": "是否该人员强行通过安检门且未退回",
       "category": "forced_passage",
-      "triggerKinds": ["cue.on"],
+      "triggerKinds": [
+        "cue.on"
+      ],
       "preSeconds": 8,
       "postSeconds": 6,
       "criteria": [
@@ -15,6 +17,46 @@
         "无法区分目标",
         "关键时段或目标所在区域不可见"
       ]
+    },
+    {
+      "id": "guard_sleeping",
+      "description": "安保人员是否处于睡觉或打瞌睡状态",
+      "category": "guard_behavior",
+      "triggerKinds": [
+        "behavior.sample"
+      ],
+      "preSeconds": 0,
+      "postSeconds": 5,
+      "criteria": [
+        "画面中存在可确认的安保人员",
+        "该安保人员处于睡姿或打瞌睡姿态（头部低垂、后仰或趴在桌面）",
+        "片段内该姿态持续未见明显动作"
+      ],
+      "uncertainWhen": [
+        "无法确认是否为安保人员",
+        "关键姿态被遮挡或画面过暗"
+      ],
+      "enabled": false
+    },
+    {
+      "id": "guard_phone",
+      "description": "安保人员是否在玩手机",
+      "category": "guard_behavior",
+      "triggerKinds": [
+        "behavior.sample"
+      ],
+      "preSeconds": 0,
+      "postSeconds": 5,
+      "criteria": [
+        "画面中存在可确认的安保人员",
+        "该安保人员手持手机或其他手持屏幕设备",
+        "其视线或注意力集中在该设备上"
+      ],
+      "uncertainWhen": [
+        "无法确认是否为安保人员",
+        "手部或设备被遮挡看不清"
+      ],
+      "enabled": false
     }
   ]
 }

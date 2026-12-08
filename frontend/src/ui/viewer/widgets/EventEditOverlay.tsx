@@ -3,7 +3,7 @@ import { useConsoleStore, type CountingLine, type CountingZone, type IntegrityRe
 import { drawRegionMagnifier, fitContain } from '../../../utils/draw'
 import styles from './EventEditOverlay.module.css'
 
-type Mode = 'line' | 'zone' | 'cue' | 'integrity'
+type Mode = 'line' | 'zone' | 'cue' | 'integrity' | 'guard'
 
 export type EventEditOverlayHandle = {
   /** Commit the open draft (polygon with >=3 vertices); returns true when committed. */
@@ -46,16 +46,20 @@ export const EventEditOverlay = forwardRef<EventEditOverlayHandle, {
   enabled: boolean
   mode: Mode
   onClose?: () => void
+  /** Guard outlines are cropped server-side, so the parent uploads them. */
+  onGuardReference?: (polygon: RoiPointXY[]) => void
 }>(function EventEditOverlay(props, ref) {
   const eventsConfig = useConsoleStore((s) => s.eventsConfig)
   const setEventsConfig = useConsoleStore((s) => s.setEventsConfig)
   const roiEnabled = useConsoleStore((s) => s.roi.enabled)
+  const { onGuardReference } = props
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [previewLine, setPreviewLine] = useState<{ a: RoiPointXY; b?: RoiPointXY } | null>(null)
   const [zoneDraft, setZoneDraft] = useState<RoiPointXY[]>([])
   const [cueDraft, setCueDraft] = useState<RoiPointXY[]>([])
   const [integrityDraft, setIntegrityDraft] = useState<RoiPointXY[]>([])
+  const [guardDraft, setGuardDraft] = useState<RoiPointXY[]>([])
   const [hoverPt, setHoverPt] = useState<RoiPointXY | null>(null)
   const lensRef = useRef<{ x: number; y: number; ctrl: boolean } | null>(null)
   const ctrlRef = useRef(false)
@@ -107,8 +111,13 @@ export const EventEditOverlay = forwardRef<EventEditOverlayHandle, {
       setIntegrityDraft([])
       return true
     }
+    if (props.mode === 'guard' && guardDraft.length >= 3) {
+      onGuardReference?.(guardDraft)
+      setGuardDraft([])
+      return true
+    }
     return false
-  }, [props.mode, zoneDraft, cueDraft, integrityDraft, eventsConfig, setEventsConfig])
+  }, [props.mode, onGuardReference, zoneDraft, cueDraft, integrityDraft, guardDraft, eventsConfig, setEventsConfig])
   useImperativeHandle(ref, () => ({ finish: commitDraft }), [commitDraft])
 
   // Esc 取消当前模式下已绘制但未闭合的草稿，不退出绘制模式。
@@ -119,6 +128,7 @@ export const EventEditOverlay = forwardRef<EventEditOverlayHandle, {
       if (props.mode === 'line') setPreviewLine(null)
       else if (props.mode === 'zone') setZoneDraft([])
       else if (props.mode === 'cue') setCueDraft([])
+      else if (props.mode === 'guard') setGuardDraft([])
       else setIntegrityDraft([])
     }
     window.addEventListener('keydown', onKey)
@@ -250,6 +260,21 @@ export const EventEditOverlay = forwardRef<EventEditOverlayHandle, {
         ctx.stroke()
       }
 
+      // 安保人员参考轮廓（紫色；实际样例图由服务端裁剪保存）
+      ctx.strokeStyle = 'rgba(178, 102, 255, 0.7)'
+      ctx.fillStyle = 'rgba(178, 102, 255, 0.08)'
+      for (const reference of eventsConfig.guardReferences || []) {
+        if (reference.polygon.length < 3) continue
+        ctx.beginPath()
+        ctx.moveTo(toDx(reference.polygon[0]), toDy(reference.polygon[0]))
+        for (let i = 1; i < reference.polygon.length; i++) {
+          ctx.lineTo(toDx(reference.polygon[i]), toDy(reference.polygon[i]))
+        }
+        ctx.closePath()
+        ctx.fill()
+        ctx.stroke()
+      }
+
       // 草稿 line
       if (props.mode === 'line' && previewLine?.a) {
         ctx.lineWidth = 3
@@ -336,11 +361,35 @@ export const EventEditOverlay = forwardRef<EventEditOverlayHandle, {
         }
       }
 
+      // 草稿 guard（安保人员参考轮廓）
+      if (props.mode === 'guard' && (guardDraft.length > 0 || hoverPt)) {
+        ctx.lineWidth = 2
+        ctx.strokeStyle = 'rgba(178, 102, 255, 0.95)'
+        ctx.fillStyle = 'rgba(178, 102, 255, 0.12)'
+        const pts = hoverPt ? [...guardDraft, hoverPt] : guardDraft
+        if (pts.length >= 1) {
+          ctx.beginPath()
+          ctx.moveTo(toDx(pts[0]), toDy(pts[0]))
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(toDx(pts[i]), toDy(pts[i]))
+          if (guardDraft.length >= 3) ctx.closePath()
+          ctx.stroke()
+          if (guardDraft.length >= 3) ctx.fill()
+        }
+        for (let i = 0; i < guardDraft.length; i++) {
+          const p = guardDraft[i]
+          ctx.beginPath()
+          ctx.arc(toDx(p), toDy(p), i === 0 ? 6 : 5, 0, Math.PI * 2)
+          ctx.fillStyle = i === 0 ? 'rgba(255,255,255,0.95)' : 'rgba(178, 102, 255, 0.95)'
+          ctx.fill()
+        }
+      }
+
       const lens = lensRef.current
       if (lens?.ctrl && (anchor.tagName === 'VIDEO' || anchor.tagName === 'IMG')) {
         const color = props.mode === 'line' ? 'rgba(255, 215, 0, 0.95)'
           : props.mode === 'zone' ? 'rgba(255, 99, 132, 0.95)'
-            : props.mode === 'cue' ? 'rgba(34, 221, 255, 0.95)' : 'rgba(255, 193, 7, 0.95)'
+            : props.mode === 'cue' ? 'rgba(34, 221, 255, 0.95)'
+              : props.mode === 'guard' ? 'rgba(178, 102, 255, 0.95)' : 'rgba(255, 193, 7, 0.95)'
         drawRegionMagnifier(ctx, anchor as HTMLVideoElement | HTMLImageElement, canvas, lens,
           r.width, r.height, src.w, src.h, { color })
       }
@@ -354,7 +403,7 @@ export const EventEditOverlay = forwardRef<EventEditOverlayHandle, {
       ro.disconnect()
       window.removeEventListener('resize', draw)
     }
-  }, [eventsConfig, previewLine, zoneDraft, cueDraft, integrityDraft, hoverPt, lensTick, props.mode, props.anchorRef])
+  }, [eventsConfig, previewLine, zoneDraft, cueDraft, integrityDraft, guardDraft, hoverPt, lensTick, props.mode, props.anchorRef])
 
   if (!props.enabled) return null
 
@@ -402,9 +451,9 @@ export const EventEditOverlay = forwardRef<EventEditOverlayHandle, {
             setPreviewLine(null)
           }
         } else {
-          // zone / cue / integrity 共用多边形草稿逻辑
-          const draft = props.mode === 'cue' ? cueDraft : props.mode === 'integrity' ? integrityDraft : zoneDraft
-          const setDraft = props.mode === 'cue' ? setCueDraft : props.mode === 'integrity' ? setIntegrityDraft : setZoneDraft
+          // zone / cue / integrity / guard 共用多边形草稿逻辑
+          const draft = props.mode === 'cue' ? cueDraft : props.mode === 'integrity' ? integrityDraft : props.mode === 'guard' ? guardDraft : zoneDraft
+          const setDraft = props.mode === 'cue' ? setCueDraft : props.mode === 'integrity' ? setIntegrityDraft : props.mode === 'guard' ? setGuardDraft : setZoneDraft
           if (draft.length >= 3) {
             const first = draft[0]
             const fc = fitContain(rect.width, rect.height, src.w, src.h)

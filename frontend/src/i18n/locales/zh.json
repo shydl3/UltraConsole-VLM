@@ -63,14 +63,18 @@
     "preparingUpload": "浏览器无法直接播放此格式，正在服务器上生成兼容预览…",
     "preparingConvert": "正在生成兼容预览（仅视频；H.264 免转码秒级完成，HEVC 长录像可能需要数分钟）：",
     "prepareError": "兼容预览生成失败：",
-    "prepareCancelled": "已取消兼容预览，请重新选择视频以重试。"
+    "prepareCancelled": "已取消兼容预览，请重新选择视频以重试。",
+    "drawGuard": "框选安保人员",
+    "guardHint": "在当前画面上圈出一名安保人员（至少三个点后点击起点闭合）；服务端会裁剪成参考样例图，供安保行为规则辨认身份。",
+    "guardNeedVideo": "请先选择视频，再框选安保人员。",
+    "guardFailed": "保存安保人员参考图失败："
   },
   "serverBrowser": {
     "title": "从服务器选择视频",
     "titleMultiple": "从服务器添加视频",
     "titleFolder": "批量处理：选择文件夹",
-    "hint": "仅可浏览服务器目录 {{root}} 内的视频（可通过 backend/.env 的 VLM_BROWSE_ROOT 修改）；选中后按引用登记，不经过浏览器上传。",
-    "folderHint": "进入目标文件夹后，点击下方按钮一次导入其中的全部视频（仅当前文件夹，不含子文件夹）。请确保这些视频的相机角度完全一致，之后只需绘制一次区域。",
+    "hint": "仅可浏览服务器上允许的目录：默认是用户主目录与已挂载的外部硬盘（/mnt、/media、/run/media 下的块设备）；可用 backend/.env 的 VLM_BROWSE_ROOT 配置一个或多个目录（冒号分隔）。选中后按引用登记，不经过浏览器上传。",
+    "folderHint": "进入目标文件夹后，点击下方按钮一次导入该文件夹及其全部子目录中的视频；打开文件夹只显示当前目录内容，不会遍历子目录。请确保这些视频的相机角度完全一致，之后只需绘制一次区域。",
     "parent": "上一级",
     "refresh": "刷新",
     "loading": "正在读取目录…",
@@ -79,15 +83,16 @@
     "selected": "已选 {{count}} 项",
     "confirm": "确定选择",
     "importing": "正在登记 {{current}}/{{total}}…",
-    "folderCount": "当前文件夹 {{count}} 个视频",
-    "importFolder": "导入当前文件夹（{{count}} 个视频）",
-    "folderImporting": "正在导入当前文件夹…",
+    "folderCount": "当前文件夹 {{count}} 个视频 · {{dirs}} 个子目录（导入时含全部子目录）",
+    "importFolder": "导入该文件夹及子目录",
+    "folderImporting": "正在导入该文件夹及子目录…",
     "folderPartial": "已成功导入 {{count}} 个视频；失败项如下，可先加入已导入的视频或重试。",
-    "folderEmpty": "当前文件夹没有可导入的视频文件。",
+    "folderEmpty": "该文件夹及其子目录中没有可导入的视频文件。",
     "folderErrors": "{{count}} 个文件导入失败：",
-    "folderTruncated": "文件过多，本次仅导入前 {{count}} 个视频。",
+    "folderTruncated": "文件过多，本次仅导入前 {{count}} 个视频（可调大 VLM_FOLDER_IMPORT_LIMIT）。",
     "addImported": "加入已导入的 {{count}} 个视频",
-    "cancel": "取消"
+    "cancel": "取消",
+    "rootsHint": "以下是服务器上可浏览的位置（用户主目录与已挂载的外部硬盘）。点击进入后只显示该目录的内容。"
   },
   "monitor": {
     "reset": "重置",
@@ -240,7 +245,14 @@
     "conditionYes": "满足",
     "conditionNo": "不满足",
     "conditionUnknown": "无法确认",
-    "evidenceAt": "证据 @"
+    "evidenceAt": "证据 @",
+    "behavior": "抽样规划",
+    "guardTitle": "安保人员参考",
+    "guardHint": "安保行为规则不绑定任何区域，只用这里的参考样例图辨认安保人员；同一批任务共用。",
+    "guardEmpty": "尚未框选安保人员。请在上方视频工具栏点击“框选安保人员”，在画面中圈出一名安保人员。",
+    "guardRemove": "删除",
+    "guardCount": "{{count}} 张安保参考",
+    "behaviorSamples": "抽样片段"
   },
   "vlmCue": {
     "title": "信号区阈值",
@@ -314,7 +326,17 @@
     "yes": "是",
     "no": "否",
     "lowOutputBudget": "当前沿用的输出上限低于详细描述建议值，可能截断回答。",
-    "useOutputBudget": "使用推荐输出上限"
+    "useOutputBudget": "使用推荐输出上限",
+    "behaviorGroup": "安保行为抽样",
+    "behaviorHint": "仅对启用的安保行为规则生效：在有人时段内随机抽取片段送入模型；片段互不重叠，随机种子写入任务便于复现。",
+    "behaviorSampleRatio": "抽样比例",
+    "behaviorSampleRatioHint": "抽样时长占“有人时段”的比例；0.1 即约 10%。",
+    "behaviorClipSec": "片段时长（秒）",
+    "behaviorClipSecHint": "每个抽样片段的长度；睡觉、玩手机等持续性行为 5 秒通常足够判断。",
+    "behaviorMaxSamples": "最大片段数",
+    "behaviorMaxSamplesHint": "成本闸门：超过后截断并在任务中标记；0 表示不限制。",
+    "behaviorSeed": "随机种子",
+    "behaviorSeedHint": "0 表示每次随机；固定数值可复现同一批抽样。"
   },
   "library": {
     "title": "记录与视频管理",
@@ -417,7 +439,11 @@
     "playbackBuilding": "正在生成回放代理 {{progress}}%",
     "playbackReady": "已使用回放代理（faststart + 1 秒关键帧），拖动与跳转更快。",
     "playbackRetry": "重试生成回放代理",
-    "playbackHint": "一次性转码，之后拖动/跳转几乎即时；原视频与分析结果不受影响。"
+    "playbackHint": "一次性转码，之后拖动/跳转几乎即时；原视频与分析结果不受影响。",
+    "behaviorSample": "抽样片段 #{{index}}",
+    "guards": "确认的安保人员",
+    "noGuards": "模型未确认任何安保人员",
+    "combinedDecision": "模型对整段的自述结论"
   },
   "eventRules": {
     "title": "事件规则定义",
@@ -515,6 +541,11 @@
     "notReady": "请启用 1–30 条有效规则并配置匹配的 POI 或完整性检测区。",
     "saveAndStart": "保存规则并开始分析",
     "snapshot": "本次分析使用的事件规则",
-    "legacy": "历史配置"
+    "legacy": "历史配置",
+    "behavior.sample": "随机抽样片段",
+    "category.guard_behavior": "安保人员行为",
+    "categoryHint.guard_behavior": "不绑定任何区域；在有人时段随机抽取片段，结合安保人员参考图判定。",
+    "guardNoRegion": "无需区域",
+    "guardManaged": "使用 {{count}} 张安保参考图"
   }
 }
