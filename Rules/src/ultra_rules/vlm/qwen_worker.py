@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
 from .behavior import behavior_rules, read_plan
-from .contracts import ConditionCheck, ModelAnswer, RunRequest
+from .contracts import ModelAnswer, RunRequest
 from .decision import (
     RETREAT_SECONDS,
     build_target_index,
@@ -19,7 +20,8 @@ from .decision import (
     tracked_through,
 )
 from .prompting import PROMPT_VERSION, guard_prompt, integrity_prompt, prompt
-from .results import aggregate_result, apply_answer, complete_json_answer, decision_from_conditions, parse_answer
+from .results import (aggregate_result, apply_answer, complete_json_answer, decision_from_conditions,
+                       json_body, parse_answer)
 from .sampling import build_behavior_sample, build_sample, windows
 from .segmenting import read_manifest
 from .storage import VERSION, append_json, digest, iter_jsonl, progress, read_json, write_json
@@ -254,6 +256,13 @@ def _process_candidate(run_dir, config, request, candidate, events, state, group
                  decisions=state["counts"], currentSegment=state.get("currentSegment", 0))
 
 
+# Qwen3-VL patchifies with patch_size * merge_size = 32 per side. ``infer`` turns the
+# processor's own resize off so sampled frames keep their pre-scaled size, and that
+# flag also covers these images: an exemplar cropped at e.g. 240x250 would reach the
+# vision patch embedding unresized and fail its reshape.
+GUARD_IMAGE_MULTIPLE = 32
+
+
 def _guard_images(request: RunRequest):
     """Manually drawn guard exemplars as RGB images; unreadable files drop out."""
     from PIL import Image
@@ -261,8 +270,14 @@ def _guard_images(request: RunRequest):
     images = []
     for reference in request.guardReferences:
         path = Path(reference.imagePath)
-        if path.is_file():
-            images.append(Image.open(path).convert("RGB"))
+        if not path.is_file():
+            continue
+        image = Image.open(path).convert("RGB")
+        width, height = image.size
+        aligned = (max(GUARD_IMAGE_MULTIPLE, round(width / GUARD_IMAGE_MULTIPLE) * GUARD_IMAGE_MULTIPLE),
+                   max(GUARD_IMAGE_MULTIPLE, round(height / GUARD_IMAGE_MULTIPLE) * GUARD_IMAGE_MULTIPLE))
+        images.append(image if aligned == (width, height)
+                      else image.resize(aligned, Image.Resampling.BICUBIC))
     return images
 
 
@@ -276,17 +291,39 @@ def _behavior_row(run_dir, request, rule, result_id, window):
             "inferenceStatus": "succeeded", "decision": "uncertain", "segments": []}
 
 
-def _split_conditions(answer, rules):
-    """Per-rule condition subsets re-indexed from 0; empty when the set is unusable."""
-    if not answer.conditions:
+def _rule_subsets(raw: str, rules, start: float, end: float):
+    """Per-rule condition subsets re-indexed from 0; empty when that rule is unusable.
+
+    ``parse_answer`` drops every condition when the answer does not cover all rules at
+    once, which for a multi-rule clip would void the rules the model did answer. Each
+    rule's slice is parsed on its own instead, so one incomplete rule only costs its own
+    verdict and falls back to the model's stated decision.
+    """
+    try:
+        data = json.loads(json_body(raw))
+    except (ValueError, TypeError):
         return {rule.id: [] for rule in rules}
+    conditions = data.get("conditions") if isinstance(data, dict) else None
     subsets, offset = {}, 0
     for rule in rules:
         count = len(rule.criteria or [rule.description])
-        picked = [ConditionCheck(index=condition.index - offset, value=condition.value,
-                                 evidenceTimeSec=condition.evidenceTimeSec)
-                  for condition in answer.conditions if offset <= condition.index < offset + count]
-        subsets[rule.id] = picked if len(picked) == count else []
+        picked = []
+        if isinstance(conditions, list):
+            for item in conditions:
+                if not isinstance(item, dict):
+                    continue
+                index = item.get("index", item.get(" index"))
+                if isinstance(index, int) and not isinstance(index, bool) and offset <= index < offset + count:
+                    picked.append({**item, "index": index - offset})
+        subsets[rule.id] = []
+        if picked:
+            try:
+                parsed = parse_answer(json.dumps({**data, "conditions": picked}, ensure_ascii=False),
+                                      start, end, count, trigger=None, check_timestamps=False)
+            except (ValueError, TypeError):
+                parsed = None
+            if parsed is not None:
+                subsets[rule.id] = parsed.conditions
         offset += count
     return subsets
 
@@ -306,7 +343,7 @@ def _process_behavior_sample(run_dir, config, request, window, rules, state, ima
         frames, metadata, manifest = build_behavior_sample(run_dir, config, request, start, end, sample_id)
         part = {"window": manifest["window"], "quality": dict(manifest["quality"]),
                 "sampleManifest": f"samples/{sample_id}.json", "previewPath": f"previews/{sample_id}.jpg"}
-        answer = None
+        answer, answer_raw = None, ""
         if request.dryRun:
             part.update(decision="uncertain", reason="仅抽帧预览，未调用模型", modelDecisionConfidence=None,
                         downgradeReasons=[])
@@ -351,21 +388,24 @@ def _process_behavior_sample(run_dir, config, request, window, rules, state, ima
             part["rawOutputPath"] = attempts[-1]["rawOutputPath"]
             part["guards"] = [guard.model_dump() for guard in answer.guards]
             part["combinedModelDecision"] = answer.decision
-        subsets = _split_conditions(answer, rules) if answer is not None else {}
+            answer_raw = raw
+        subsets = _rule_subsets(answer_raw, rules, start, end) if answer is not None else {}
         for rule in rules:
             output = outputs.get(rule.id)
             if output is None:
                 continue
             rule_part = dict(part)
             if answer is not None:
-                sub = ModelAnswer(decision="uncertain",
+                # The model states one verdict for the whole clip, so that is what the
+                # per-rule record reports; the rule's own conditions decide the outcome
+                # and a mismatch between the two stays visible.
+                sub = ModelAnswer(decision=answer.decision,
                                   confidence=answer.confidence if len(rules) == 1 else None,
                                   reason=answer.reason, videoDescription=answer.videoDescription,
                                   conditions=subsets.get(rule.id, []))
+                sub._parse_warnings = list(answer._parse_warnings)
                 apply_answer(rule_part, sub, sample_times=manifest["sampleTimesSeconds"],
                              source_indices=manifest["sourceFrameIndices"], trigger=None)
-                # One inference covers every rule, so the model states no per-rule verdict.
-                rule_part["modelDecision"] = rule_part["decision"]
             output["segments"] = [rule_part]
             aggregate_result(output)
             for key in ("guards", "combinedModelDecision", "rawOutputPath", "attempts", "requestFingerprint"):

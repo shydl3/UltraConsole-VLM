@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react'
 import { useT } from '../../i18n'
-import { REVIEW_DECISIONS, type ReviewFacets, type ReviewFilter } from '../../utils/review'
+import { REVIEW_DECISIONS, type ReviewFacets, type ReviewFilter, type RuleCoverageRow } from '../../utils/review'
 import styles from './ReviewDialog.module.css'
 
-export function ReviewFilters({ filter, facets, rules, pageSize, onChange, onPageSize }: {
+export function ReviewFilters({ filter, facets, rows, pageSize, onChange, onPageSize }: {
   filter: ReviewFilter
   facets: ReviewFacets
-  rules: { id: string; name: string }[]
+  /** Every rule of the run, including the ones without any record. */
+  rows: RuleCoverageRow[]
   pageSize: number
   onChange: (patch: Partial<ReviewFilter>) => void
   onPageSize: (size: number) => void
@@ -47,8 +48,6 @@ export function ReviewFilters({ filter, facets, rules, pageSize, onChange, onPag
   ] as { key: string; label: string; count: number; patch: Partial<ReviewFilter> }[]
   const current = filter.decision ?? filter.inferenceStatus ?? (filter.flagged ? 'flagged' : 'all')
 
-  const ruleIds = Array.from(new Set([...rules.map(rule => rule.id), ...Object.keys(facets.eventDefinitionId)]))
-  const ruleName = new Map(rules.map(rule => [rule.id, rule.name]))
   const tracks = Object.keys(facets.trackId).sort((a, b) => Number(a) - Number(b))
   const filtered = Boolean(filter.decision || filter.inferenceStatus || filter.flagged || filter.eventId || filter.trackId != null || filter.q)
 
@@ -66,8 +65,8 @@ export function ReviewFilters({ filter, facets, rules, pageSize, onChange, onPag
       <label>{t('review.rule')}
         <select value={filter.eventId ?? ''} onChange={event => onChange({ eventId: event.target.value || undefined })}>
           <option value="">{t('review.allRules')}</option>
-          {ruleIds.map(id => <option key={id} value={id}>
-            {ruleName.get(id) || id} ({facets.eventDefinitionId[id] ?? 0})
+          {rows.map(row => <option key={row.id} value={row.id}>
+            {row.name} ({row.detected ? row.records : t('review.notDetectedShort')})
           </option>)}
         </select>
       </label>

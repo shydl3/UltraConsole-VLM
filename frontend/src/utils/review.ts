@@ -29,14 +29,41 @@ export type ReviewMarker = {
   inferenceStatus?: string
 }
 
+/** One rule the run judged, as reported by the backend regardless of result rows. */
+export type ReviewRule = {
+  id: string
+  name: string
+  category?: string
+  triggerKinds?: string[]
+  enabled?: boolean
+}
+
 export type ReviewFacets = {
   decision: Record<string, number>
   inferenceStatus: Record<string, number>
   eventDefinitionId: Record<string, number>
   trackId: Record<string, number>
   byEvent: Record<string, { match: number; no_match: number; uncertain: number }>
+  /** Every rule this run judged, including the ones that produced no record. */
+  rules: ReviewRule[]
   flagged: number
   total: number
+}
+
+export type RuleCoverageRow = {
+  id: string
+  name: string
+  category?: string
+  triggerKinds: string[]
+  counts: { match: number; no_match: number; uncertain: number }
+  /** Verdicts recorded for this rule. */
+  total: number
+  /** Result rows of any kind, including legacy rows without a verdict. */
+  records: number
+  /** False when the rule took part in the run but produced no record at all. */
+  detected: boolean
+  /** True when the rule is only known from result rows (definitions unavailable). */
+  unknown: boolean
 }
 
 export type ReviewPage = {
@@ -54,7 +81,42 @@ export const REVIEW_PAGE_SIZE = 50
 
 export const EMPTY_FILTER: ReviewFilter = { sort: 'time', order: 'asc' }
 export const EMPTY_FACETS: ReviewFacets = {
-  decision: {}, inferenceStatus: {}, eventDefinitionId: {}, trackId: {}, byEvent: {}, flagged: 0, total: 0,
+  decision: {}, inferenceStatus: {}, eventDefinitionId: {}, trackId: {}, byEvent: {}, rules: [], flagged: 0, total: 0,
+}
+
+/**
+ * Every rule the run judged, with the verdicts it produced.
+ *
+ * Rules that never triggered stay in the list with `detected: false`, so the review
+ * window can say "not detected for this rule" instead of silently hiding them. Rules
+ * that only appear in result rows (definitions unavailable) are appended as unknown.
+ */
+export function ruleCoverageRows(
+  rules: ReviewRule[],
+  facets: Pick<ReviewFacets, 'byEvent' | 'eventDefinitionId'>,
+): RuleCoverageRow[] {
+  const rows = new Map<string, RuleCoverageRow>()
+  const add = (id: string, name: string, category: string | undefined, triggerKinds: string[], unknown: boolean) => {
+    if (!id || rows.has(id)) return
+    rows.set(id, {
+      id, name: name || id, category, triggerKinds, unknown,
+      counts: { match: 0, no_match: 0, uncertain: 0 }, total: 0, records: 0, detected: false,
+    })
+  }
+  for (const rule of rules) {
+    if (rule.enabled !== false) add(rule.id, rule.name, rule.category, rule.triggerKinds ?? [], false)
+  }
+  for (const id of Object.keys(facets.eventDefinitionId)) add(id, '', undefined, [], true)
+  for (const [id, row] of rows) {
+    const counts = facets.byEvent[id]
+    if (counts) {
+      row.counts = { match: counts.match ?? 0, no_match: counts.no_match ?? 0, uncertain: counts.uncertain ?? 0 }
+      row.total = row.counts.match + row.counts.no_match + row.counts.uncertain
+    }
+    row.records = facets.eventDefinitionId[id] ?? row.total
+    row.detected = row.total > 0 || row.records > 0
+  }
+  return [...rows.values()]
 }
 
 /** Serialize the review filters; empty values are omitted so the URL stays readable. */

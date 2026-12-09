@@ -410,7 +410,10 @@ def snapshot(run_dir: Path):
     path = run_dir / "request.json"
     if not path.exists():
         return {"libraryRevision": None, "rules": []}
-    events = vlm_jobs.read_json(path).get("request", {}).get("events", [])
+    # Older and CLI runs already contain the effective event definitions. Disabled
+    # rules never took part in the analysis, so they must not show up as "involved".
+    events = [event for event in vlm_jobs.read_json(path).get("request", {}).get("events", [])
+              if event.get("enabled", True)]
     return {"libraryRevision": None, "rules": [
         {"id": e["id"], "name": e["description"][:160], "version": None, "event": e} for e in events
     ]}

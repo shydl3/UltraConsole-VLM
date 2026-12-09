@@ -187,6 +187,67 @@ def test_dry_run_reports_clips_without_calling_the_model(tmp_path, monkeypatch):
     assert (run_dir / "samples" / "behavior-0000.json").is_file()
 
 
+def test_partial_conditions_only_cost_the_rule_the_model_skipped(tmp_path, monkeypatch):
+    """A rule the model answered keeps its verdict; only the skipped rule falls back."""
+    run_dir = _run_dir(tmp_path)
+
+    class Partial(FakeModel):
+        def infer(self, frames, metadata, question, max_tokens, images=None):
+            raw, stats = super().infer(frames, metadata, question, max_tokens, images=images)
+            body = json.loads(raw)
+            # Only the sleeping rule's two conditions come back; the phone rule is skipped.
+            body["conditions"] = body["conditions"][:2]
+            return json.dumps(body, ensure_ascii=False), stats
+
+    _install(monkeypatch, Partial)
+
+    understand(run_dir)
+
+    by_id = {row["resultId"]: row for row in iter_jsonl(run_dir / "results.jsonl")}
+    sleeping = by_id["behavior-0000-guard_sleeping"]
+    phone = by_id["behavior-0000-guard_phone"]
+    assert [c["value"] for c in sleeping["conditions"]] == ["yes", "no"]
+    assert sleeping["decision"] == "no_match"
+    # No usable conditions of its own: the record falls back to the stated clip verdict.
+    assert phone["conditions"] == [] and "conditions_unavailable" in phone["qualityWarnings"]
+    assert phone["decision"] == phone["modelDecision"] == "uncertain"
+
+
+def test_clip_verdict_is_reported_per_rule_and_mismatch_is_real(tmp_path, monkeypatch):
+    run_dir = _run_dir(tmp_path)
+    _install(monkeypatch)
+
+    understand(run_dir)
+
+    row = {r["resultId"]: r for r in iter_jsonl(run_dir / "results.jsonl")}["behavior-0000-guard_phone"]
+    # The model stated one verdict for the whole clip; this rule's conditions decided
+    # otherwise, so the record reports both and flags the disagreement.
+    assert row["modelDecision"] == row["combinedModelDecision"] == "uncertain"
+    assert row["decision"] == "match" and "condition_decision_mismatch" in row["qualityWarnings"]
+
+
+def test_guard_images_are_aligned_to_the_vision_patch_grid(tmp_path):
+    """Inference disables the processor resize, so exemplars must already fit the grid.
+
+    A crop whose side is not a multiple of patch_size * merge_size (32) reaches the
+    vision patch embedding unresized and its reshape fails, which failed every rule of
+    every sampled clip.
+    """
+    request = SimpleNamespace(guardReferences=[])
+    sizes = [(240, 250), (64, 64), (17, 300)]
+    for index, size in enumerate(sizes):
+        path = tmp_path / f"guard{index}.jpg"
+        Image.new("RGB", size, (10, 20, 30)).save(path)
+        request.guardReferences.append(SimpleNamespace(imagePath=str(path)))
+    request.guardReferences.append(SimpleNamespace(imagePath=str(tmp_path / "missing.jpg")))
+
+    images = worker._guard_images(request)
+
+    assert len(images) == 3  # the unreadable exemplar drops out
+    assert [image.size for image in images] == [(256, 256), (64, 64), (32, 288)]
+    assert all(width % 32 == 0 and height % 32 == 0 for width, height in (i.size for i in images))
+
+
 def test_runs_without_guard_rules_keep_their_previous_behavior(tmp_path, monkeypatch):
     run_dir = tmp_path / "plain"
     run_dir.mkdir()

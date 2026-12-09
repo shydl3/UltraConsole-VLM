@@ -5,7 +5,7 @@ import json
 from .contracts import EventDefinition, IntegrityZone
 
 PROMPT_VERSION = "target-event-described-json-v6"
-GUARD_PROMPT_VERSION = "guard-behavior-described-json-v1"
+GUARD_PROMPT_VERSION = "guard-behavior-described-json-v3"
 
 
 def prompt(candidate: dict, event: EventDefinition, manifest: dict, *, retry: bool = False, cue_evidence: dict | None = None):
@@ -85,8 +85,8 @@ def guard_prompt(manifest: dict, rules: list[EventDefinition], *, reference_coun
     context = {"window": manifest["window"], "quality": manifest["quality"],
                "people": manifest.get("people", [])[:8], "observations": summary}
     reference_note = (
-        f"第一张图片是人工标注的安保人员样例（共 {reference_count} 张样例图中的第一张）；"
-        "视频中着装、体态与样例一致的人员视为安保人员，其余人员是路人。\n"
+        f"随视频附带的 {reference_count} 张图片均为人工标注的安保人员样例；"
+        "视频中着装、体态与任一样例一致的人员视为安保人员，其余人员是路人。\n"
         if reference_count else
         "本次没有提供安保人员样例图：请依据画面中的制服、装备与岗位位置判断，无法判断时视为没有可确认的安保人员。\n")
     return (
@@ -101,6 +101,8 @@ def guard_prompt(manifest: dict, rules: list[EventDefinition], *, reference_coun
         f"规则与判定条件：{json.dumps(blocks, ensure_ascii=False, separators=(',', ':'))}\n"
         f"辅助数据：{json.dumps(context, ensure_ascii=False, separators=(',', ':'))}\n"
         "默认否认：只有在画面中清晰看到某条件所需的现象时才认定其发生；看不到即视为未满足，不得据描述推断已发生。"
+        "每条规则描述的是不同的行为，必须各自独立判断：一条规则的条件成立不代表另一条成立，"
+        "也不得因为片段里有人在场就把各条条件都写成 yes；某规则所需的现象在片段中看不到时，其条件必须写 no。"
         "片段只有数秒：按片段内实际可见的持续状态判断，不得因片段短把已看到的状态写成 unknown。\n"
         "仅输出一个JSON对象，按顺序包含videoDescription、conditions、decision、confidence、reason五个字段，可附加guards字段；"
         "不输出Markdown、内部推理或JSON以外的文字，不重复字段。\n"

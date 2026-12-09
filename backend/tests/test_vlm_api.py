@@ -679,3 +679,31 @@ def test_guard_reference_crop_list_image_and_delete(client, tmp_path):
     assert client.delete(f"/api/vlm/guard-references/{record['id']}").json() == {"ok": True, "removed": True}
     assert client.get("/api/vlm/guard-references").json() == []
     assert client.get(record["imageUrl"]).status_code == 404
+
+
+def test_results_report_every_involved_rule_even_without_records(client):
+    folder = api.DATA_ROOT / "runs/quiet"
+    folder.mkdir(parents=True)
+    write_json(folder / "status.json", {"runId": "quiet", "state": "completed"})
+    write_json(folder / "request.json", {"request": {"events": [
+        {"id": "guard_sleeping", "description": "安保人员是否在睡觉", "category": "guard_behavior",
+         "triggerKinds": ["behavior.sample"], "enabled": True},
+        {"id": "guard_phone", "description": "安保人员是否在玩手机", "category": "guard_behavior",
+         "triggerKinds": ["behavior.sample"], "enabled": True},
+        {"id": "switched_off", "description": "未启用规则", "enabled": False},
+    ]}})
+    (folder / "results.jsonl").write_text(json.dumps({
+        "resultId": "r1", "triggerSec": 3.0, "decision": "no_match", "inferenceStatus": "succeeded",
+        "eventDefinitionId": "guard_sleeping", "description": "安保人员是否在睡觉", "reason": "未睡觉"}) + "\n")
+
+    page = client.get("/api/vlm/runs/quiet/results").json()
+    rules = {row["id"]: row for row in page["facets"]["rules"]}
+    # The rule that never triggered is still reported, so the review window can say so;
+    # a disabled rule never took part in the analysis and stays out.
+    assert set(rules) == {"guard_sleeping", "guard_phone"}
+    assert rules["guard_phone"]["name"] == "安保人员是否在玩手机"
+    assert rules["guard_phone"]["category"] == "guard_behavior"
+    assert rules["guard_phone"]["triggerKinds"] == ["behavior.sample"]
+    assert page["facets"]["byEvent"] == {"guard_sleeping": {"match": 0, "no_match": 1, "uncertain": 0}}
+    # The definitions endpoint reports the same involved rules.
+    assert {row["id"] for row in client.get("/api/vlm/runs/quiet/rules").json()["rules"]} == set(rules)

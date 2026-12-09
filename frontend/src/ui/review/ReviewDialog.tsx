@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useT } from '../../i18n'
 import {
-  EMPTY_FILTER, markerOffset, nearestMarker, savedPageSize, savedPreRoll, seekTarget,
-  type ReviewFilter, type ReviewMarker,
+  EMPTY_FILTER, markerOffset, nearestMarker, ruleCoverageRows, savedPageSize, savedPreRoll, seekTarget,
+  type ReviewFilter, type ReviewMarker, type ReviewRule,
 } from '../../utils/review'
 import { formatDuration } from '../../utils/library'
 import { activeVlm } from '../../utils/vlm'
@@ -131,8 +131,19 @@ export function ReviewDialog({ target, onClose, standalone = false }: {
     const marker = data.markers.find(item => item.resultId === resultId)
     if (marker) jump(marker)
   }, [data.markers, jump])
-  const rules = useMemo(() => (data.snapshot?.rules ?? []).map(rule => ({ id: rule.id, name: rule.name })), [data.snapshot])
-  const ruleNames = useMemo(() => new Map(rules.map(rule => [rule.id, rule.name])), [rules])
+  // The backend reports every rule the run judged; the snapshot only fills in names
+  // for runs created before that list existed.
+  const coverage = useMemo(() => {
+    const reported: ReviewRule[] = data.facets.rules ?? []
+    const snapshotRules: ReviewRule[] = (data.snapshot?.rules ?? []).map(rule => ({
+      id: rule.id, name: rule.name, category: rule.event.category, triggerKinds: rule.event.triggerKinds,
+      enabled: rule.event.enabled,
+    }))
+    return ruleCoverageRows(reported.length ? reported : snapshotRules, data.facets)
+  }, [data.facets, data.snapshot])
+  const undetected = useMemo(() => coverage.filter(row => !row.detected), [coverage])
+  const ruleNames = useMemo(() => new Map(coverage.map(row => [row.id, row.name])), [coverage])
+  const pending = Boolean(data.run && activeVlm(data.run.state))
   const activeId = follow && data.items.some(item => item.resultId === followId) ? followId : focusId
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
@@ -226,11 +237,11 @@ export function ReviewDialog({ target, onClose, standalone = false }: {
           </details>}
         </div>
         {isRun && <div className={styles.right}>
-          <RuleCoverage rules={data.snapshot?.rules ?? []} byEvent={data.facets.byEvent} onSelect={eventId => patch({ eventId })} />
+          <RuleCoverage rows={coverage} pending={pending} onSelect={eventId => patch({ eventId })} />
           <ReviewFilters
             filter={filter}
             facets={data.facets}
-            rules={rules}
+            rows={coverage}
             pageSize={pageSize}
             onChange={patch}
             onPageSize={changePageSize}
@@ -238,7 +249,15 @@ export function ReviewDialog({ target, onClose, standalone = false }: {
           <div className={styles.results} onKeyDown={onKeyDown} tabIndex={0} aria-label={t('review.results')}>
             {data.run && activeVlm(data.run.state) && <p className={styles.hint}>{t('review.live')}</p>}
             {data.loading && !data.items.length && <p className={styles.empty}>{t('review.loading')}</p>}
-            {!data.loading && !data.items.length && <p className={styles.empty}>{data.facets.total ? t('review.empty') : t('review.noResults')}</p>}
+            {!data.loading && !data.items.length && <div className={styles.empty}>
+              <p>{data.facets.total ? t('review.empty') : t('review.noResults')}</p>
+              {/* Say which rules produced nothing, so an empty list never hides a rule. */}
+              {!!undetected.length && <ul className={styles.undetected}>
+                {undetected.map(row => <li key={row.id}>
+                  <strong>{row.name}</strong> · {pending ? t('review.rulePending') : t('review.notDetected')}
+                </li>)}
+              </ul>}
+            </div>}
             <div className={styles.list}>{data.items.map(result => <ResultCard
               key={result.resultId}
               result={result}

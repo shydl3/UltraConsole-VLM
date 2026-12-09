@@ -27,7 +27,7 @@ def manifest():
 
 
 def test_guard_prompt_version_is_pinned():
-    assert GUARD_PROMPT_VERSION == "guard-behavior-described-json-v1"
+    assert GUARD_PROMPT_VERSION == "guard-behavior-described-json-v3"
 
 
 def test_guard_prompt_carries_every_rule_with_global_condition_indexes():
@@ -42,8 +42,12 @@ def test_guard_prompt_carries_every_rule_with_global_condition_indexes():
     # prompt must say so instead of pretending to know.
     assert "安保人员样例" in text
     assert "没有提供安保人员样例图" in guard_prompt(manifest(), rules, reference_count=0)
+    # Every attached exemplar is announced, not just the first one.
+    assert "随视频附带的 2 张图片均为人工标注的安保人员样例" in guard_prompt(manifest(), rules, reference_count=2)
     # Overlay colours are not evidence, appearance is not described, denial is default.
     assert "不得仅凭框色认定身份" in text and "默认否认" in text and "不描述衣着" in text
+    # Rules are judged independently, so one rule's conditions cannot drag the others along.
+    assert "必须各自独立判断" in text
     assert text.index("videoDescription") < text.index("conditions") < text.index("decision")
     assert "guards" in text and "输出右花括号后立即结束" in text
 

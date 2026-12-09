@@ -806,6 +806,27 @@ def cancel_run(run_id: str):
     return result
 
 
+def _involved_rules(folder: Path) -> list[dict]:
+    """Every rule this run judged, including the ones that produced no record.
+
+    The review window must show a rule even when nothing triggered it, so the list
+    comes from the run's own definitions instead of from the result rows.
+    """
+    try:
+        snapshot = event_rules.snapshot(folder)
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    rules = []
+    for row in snapshot.get("rules") or []:
+        event = row.get("event") or {}
+        if not event.get("enabled", True):
+            continue
+        rules.append({"id": row.get("id"), "name": row.get("name") or str(event.get("description") or "")[:160],
+                      "category": event.get("category"), "triggerKinds": event.get("triggerKinds") or [],
+                      "enabled": True})
+    return rules
+
+
 @router.get("/runs/{run_id}/results")
 def results(run_id: str, offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=200),
             trackId: int | None = None, eventId: str | None = None, decision: str | None = None,
@@ -883,6 +904,7 @@ def results(run_id: str, offset: int = Query(default=0, ge=0), limit: int = Quer
     facets["flagged"] = flaggedTotal
     facets["total"] = allTotal
     facets["byEvent"] = by_event
+    facets["rules"] = _involved_rules(folder)
     return {"items": rows[offset:offset + limit], "total": len(rows), "offset": offset, "limit": limit,
             "facets": facets, "markers": markers}
 

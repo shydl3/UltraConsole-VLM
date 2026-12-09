@@ -4,6 +4,23 @@
 
 ---
 
+## 2026-12-09
+
+### 记录查看窗口展示本次分析涉及的全部规则
+
+- `GET /api/vlm/runs/{id}/results` 的 `facets` 新增 `rules`：取自任务自身的定义（`rules-snapshot.json`，回退到 `request.json`），返回本次分析实际参与判定的全部规则（id / 名称 / 类别 / 触发类型），不再只依赖结果行。
+- `event_rules.snapshot()` 回退分支过滤掉 `enabled=false` 的规则：未启用的规则从未参与分析，不应显示为「涉及」。
+- 前端「规则覆盖」改为按上述清单渲染：顶部给出「涉及 N 条 / 有记录 X 条 / 未检测到 Y 条」汇总，每行附带规则类别与触发类型；没有任何记录的规则明确标注「未检测到此条规则」（悬浮可看原因），任务运行中则显示「分析进行中，暂无记录」。
+- 结果列表为空时同样列出这些未检测到的规则；「事件规则」下拉框包含全部涉及规则，无记录者标注「未检测到」。仅在结果行中出现、定义已不可考的规则仍会补齐展示。
+- 新增 `ruleCoverageRows()` 纯函数及测试（前端 56 项）与 `test_results_report_every_involved_rule_even_without_records`（后端 100 项）。
+
+### 修复：安保行为检测在真实模型下无法运行
+
+- `qwen_worker._guard_images()` 将每张安保参考图对齐到 `patch_size * merge_size = 32` 的整数倍。`Qwen.infer()` 传的 `do_resize=False` 同时作用于图片分支，参考图尺寸由用户框选决定（实测 307x325），未对齐时视觉 patch embedding 的 reshape 直接报错，导致每个抽样片段的每条规则都推理失败；dry-run 与单元测试均未覆盖该路径。
+- `_process_behavior_sample()` 不再用占位 `decision="uncertain"` 构造单规则答案：消除误报的 `condition_decision_mismatch`，并在条件不可用时保留模型对整段的自述结论。
+- 新增 `_rule_subsets()` 逐规则解析条件：模型漏答某条规则的条件时，只影响该规则，不再丢弃全部规则的条件。
+- `guard_prompt()` 声明全部参考样例图（原先只提第一张），并要求各规则独立判断；`GUARD_PROMPT_VERSION` 升至 `guard-behavior-described-json-v3`。
+
 ## 2026-12-08
 
 ### 批量导入支持嵌套目录
